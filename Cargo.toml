@@ -16,7 +16,7 @@ keywords = ["cryptocurrency", "post-quantum", "sqisign", "randomx", "utxo"]
 categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
 
 [dependencies]
-argon2 = "0.5"
+argon2 = "0.6"
 bip39 = "2"
 blake3 = "1.5"
 chacha20poly1305 = "0.10"
