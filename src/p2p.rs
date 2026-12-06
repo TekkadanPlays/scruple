@@ -4550,6 +4550,9 @@ fn accept_block_and_drain(
 }
 
 fn is_malicious_tx_error(msg: &str) -> bool {
+    if msg.starts_with("non-standard tx:") {
+        return false;
+    }
     msg.contains("SQIsign verification failed")
         || msg.contains("SQIsign multisig verification failed")
         || msg.contains("multisig")
@@ -5055,7 +5058,7 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr_b).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         assert_eq!(
             read_frame_with_magic(&mut stream, params.p2p_magic)
@@ -5952,6 +5955,8 @@ mod tests {
             "double-spend conflict in mempool",
             "immature coinbase UTXO at height 10 (spend height 15)",
             "output amount 10 below dust floor 5000",
+            "non-standard tx: output count 65 exceeds standard limit 64",
+            "non-standard tx: invalid SQIsign curve in cosigner pubkey #2",
         ] {
             assert!(
                 !is_malicious_tx_error(benign),

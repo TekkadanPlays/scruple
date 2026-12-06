@@ -23,7 +23,19 @@ pub const RICH_LIST_LIMIT: usize = 20;
 const UTXO_ANALYTICS_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const IBD_BLOCK_ANALYTICS_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
-pub(crate) use scruple::pow::target_expected_hashes;
+/// Expected number of RandomX hashes required on average to meet `target_bits`,
+/// computed via `scruple::pow::work_from_bits`.
+pub(crate) fn target_expected_hashes(target_bits: u32) -> f64 {
+    let Ok(work) = scruple::pow::work_from_bits(target_bits) else {
+        return 0.0;
+    };
+    let two64 = 2.0_f64.powi(64);
+    let mut acc = 0.0_f64;
+    for &limb in work.0.iter().rev() {
+        acc = acc * two64 + (limb as f64);
+    }
+    acc
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryKind {
@@ -1117,8 +1129,12 @@ pub fn spawn_snapshot_worker(
                                 }
                             }
 
-                            // Combine all observed used address hashes (UTXOs + chain history + mempool).
+                            // Combine all observed used address hashes (UTXOs + persistent ever-seen
+                            // on-chain/mempool index + scanned chain history + mempool).
                             let mut used = history_state.used_in_history.clone();
+                            for h in c.seen_addresses(&addrs) {
+                                used.insert(h);
+                            }
                             for u in &next_snap.utxos {
                                 used.insert(u.utxo.output.addr_hash);
                             }

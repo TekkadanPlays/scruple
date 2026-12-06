@@ -479,7 +479,7 @@ impl Default for RandomXEngine {
 }
 
 /// Approximate "1-in-N" difficulty (`2^256 / hash`) of a 32-byte PoW hash.
-/// Used by solo-miner visualizers to track the closest roll seen in a session.
+/// Used by pool workers and solo-miner visualizers to rank hashes.
 #[inline]
 pub fn hash_difficulty_approx(hash: &Hash32) -> u64 {
     let hi = u64::from_be_bytes([
@@ -490,20 +490,6 @@ pub fn hash_difficulty_approx(hash: &Hash32) -> u64 {
     } else {
         (((1u128 << 64) / (hi as u128)).min(u64::MAX as u128)) as u64
     }
-}
-
-/// Expected number of RandomX hashes required on average to meet `target_bits`,
-/// computed via `work_from_bits`. Returns `0.0` on invalid or negative-mantissa target bits.
-pub fn target_expected_hashes(target_bits: u32) -> f64 {
-    let Ok(work) = work_from_bits(target_bits) else {
-        return 0.0;
-    };
-    let two64 = 2.0_f64.powi(64);
-    let mut acc = 0.0_f64;
-    for &limb in work.0.iter().rev() {
-        acc = acc * two64 + (limb as f64);
-    }
-    acc
 }
 
 trait RxAllocBackend {
@@ -861,7 +847,6 @@ impl RandomXMiner {
                     .as_ref()
                     .map(|b| b.load(Ordering::Relaxed))
                     .unwrap_or(0);
-
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
                     hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                         .copy_from_slice(&hdr.nonce.to_le_bytes());
@@ -1501,12 +1486,16 @@ mod tests {
         let e0 = [0x01; 32];
         let e1 = [0x02; 32];
 
+        // 1. 0 hugepages: full clean fallback.
         let b0 = MockBackend::new(0);
         let mut s0 = MinerAllocState::default();
         s0.ensure_seed(RandomXMode::FullMemory, base, &b0, e0)
             .unwrap();
+        assert!(!s0.cache_large_pages);
+        assert!(!s0.dataset_large_pages);
         assert!(!s0.using_large_pages(RandomXMode::FullMemory));
 
+        // 2. 128 hugepages: Light mode rotates across epochs without losing hugepages.
         let b128 = MockBackend::new(128);
         let mut s128 = MinerAllocState::default();
         s128.ensure_seed(RandomXMode::Light, base, &b128, e0)
@@ -1517,6 +1506,7 @@ mod tests {
         assert!(s128.using_large_pages(RandomXMode::Light));
         assert_eq!(b128.tracker.lock().unwrap().peak, 128);
 
+        // 3. Tight 1,040-page host: demotes cache to standard pages so the 2 GB dataset gets hugepages.
         let b1040 = MockBackend::new(1040);
         let mut s1040 = MinerAllocState::default();
         s1040
@@ -1525,10 +1515,12 @@ mod tests {
         assert!(!s1040.cache_large_pages);
         assert!(s1040.dataset_large_pages);
         assert!(s1040.using_large_pages(RandomXMode::FullMemory));
+        // Switching back to Light releases dataset hugepages and reports cache status honestly (`false`).
         s1040.drop_dataset();
         assert!(!s1040.using_large_pages(RandomXMode::Light));
         assert_eq!(b1040.tracker.lock().unwrap().in_use, 0);
 
+        // 4. Exact 1,168-page host (typical Linux setup): epoch rotation frees old 1,168 before allocating new 1,168.
         let b1168 = MockBackend::new(1168);
         let mut s1168 = MinerAllocState::default();
         s1168
@@ -1538,9 +1530,11 @@ mod tests {
         s1168
             .ensure_seed(RandomXMode::FullMemory, base, &b1168, e1)
             .unwrap();
+        assert!(s1168.cache_large_pages && s1168.dataset_large_pages);
         assert!(s1168.using_large_pages(RandomXMode::FullMemory));
         assert_eq!(b1168.tracker.lock().unwrap().peak, 1168);
 
+        // Mode toggle Light -> FullMemory restores dataset with large pages cleanly.
         s1168.drop_dataset();
         assert!(s1168.using_large_pages(RandomXMode::Light));
         assert_eq!(b1168.tracker.lock().unwrap().in_use, 128);

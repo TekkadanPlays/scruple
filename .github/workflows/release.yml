@@ -39,118 +39,51 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "ver=${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Install native build, GUI & packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake \
-            pkg-config \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libgl1-mesa-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            librsvg2-bin \
-            file
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run library unit tests
-        run: cargo test --release --lib --locked
-
-      - name: Build release binaries
-        run: cargo build --release --workspace --locked
-
-      - name: Package Linux .tar.gz, .deb, and .AppImage
+      - name: Build & stage against Ubuntu 22.04 LTS baseline (glibc 2.35)
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           VER: ${{ steps.meta.outputs.ver }}
         run: |
           set -euo pipefail
-          mkdir -p dist
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -e TAG="${TAG}" \
+            -e VER="${VER}" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            ubuntu:22.04 bash /work/.github/scripts/build-linux-ubuntu22.sh
 
-          # 1. Portable .tar.gz archive (CLI + GUI)
-          PKG="scruple-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "staging/${PKG}"
-          cp target/release/scruple "staging/${PKG}/"
-          cp target/release/scruple-gui "staging/${PKG}/"
-          cp LICENSE README.md SPEC.md "staging/${PKG}/"
-          tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
-
-          # Render 256x256 PNG icon from official SVG
-          rsvg-convert -w 256 -h 256 assets/scruple-icon.svg -o staging/scruple.png
-
-          # 2. Debian / Ubuntu .deb package
-          DEB_ROOT="staging/deb"
-          mkdir -p \
-            "${DEB_ROOT}/DEBIAN" \
-            "${DEB_ROOT}/usr/bin" \
-            "${DEB_ROOT}/usr/share/applications" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps" \
-            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
-            "${DEB_ROOT}/usr/share/doc/scruple"
-
-          install -m 0755 target/release/scruple "${DEB_ROOT}/usr/bin/scruple"
-          install -m 0755 target/release/scruple-gui "${DEB_ROOT}/usr/bin/scruple-gui"
-          install -m 0644 staging/scruple.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/scruple.png"
-          install -m 0644 assets/scruple-icon.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/scruple.svg"
-          install -m 0644 LICENSE README.md SPEC.md "${DEB_ROOT}/usr/share/doc/scruple/"
-
-          cat > "${DEB_ROOT}/usr/share/applications/scruple.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=Scruple
-          Comment=Post-quantum SQIsign + RandomX cryptocurrency node and wallet
-          Exec=scruple-gui
-          Icon=scruple
-          Terminal=false
-          Categories=Finance;Network;
-          StartupWMClass=scruple-gui
-          EOF
-
-          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
-          Package: scruple
-          Version: ${VER}
-          Section: utils
-          Priority: optional
-          Architecture: amd64
-          Maintainer: Scruple Developers <barrydeen@protonmail.com>
-          Homepage: https://scruple.money
-          Description: Scruple (XSL) post-quantum cryptocurrency full node and desktop wallet
-           Minimalist, post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency
-           node (scruple) and pure-Rust desktop wallet, visualizer, and solo/pool miner (scruple-gui).
-          EOF
-
-          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/scruple_${VER}_amd64.deb"
-
-          # 3. Portable Linux .AppImage (GUI + bundled CLI)
-          APPDIR="staging/Scruple.AppDir"
-          mkdir -p "${APPDIR}/usr/bin"
-          install -m 0755 target/release/scruple-gui "${APPDIR}/usr/bin/scruple-gui"
-          install -m 0755 target/release/scruple "${APPDIR}/usr/bin/scruple"
-          install -m 0644 staging/scruple.png "${APPDIR}/scruple.png"
-          cp "${DEB_ROOT}/usr/share/applications/scruple.desktop" "${APPDIR}/scruple.desktop"
-
-          cat > "${APPDIR}/AppRun" <<'EOF'
-          #!/bin/sh
-          HERE="$(dirname "$(readlink -f "$0")")"
-          export PATH="${HERE}/usr/bin:${PATH}"
-          exec "${HERE}/usr/bin/scruple-gui" "$@"
-          EOF
-          chmod +x "${APPDIR}/AppRun"
-
+      - name: Bundle AppImage and verify install on Ubuntu 22.04 LTS + latest Ubuntu
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+        run: |
+          set -euo pipefail
           curl -fsSL -o staging/appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x staging/appimagetool
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 staging/appimagetool \
-            "${APPDIR}" "dist/Scruple-${TAG}-x86_64.AppImage"
-
+            "staging/Scruple.AppDir" "dist/Scruple-${TAG}-x86_64.AppImage"
+          chmod +x "dist/Scruple-${TAG}-x86_64.AppImage"
           ls -lh dist/
+
+          # Verify .deb install + CLI/GUI/AppImage launch on clean Ubuntu 22.04 LTS
+          docker run --rm \
+            -e TAG="${TAG}" \
+            -e VER="${VER}" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -v "${PWD}/dist:/dist:ro" \
+            ubuntu:22.04 bash -euxo pipefail -c 'apt-get update && apt-get install -y --no-install-recommends "/dist/scruple_${VER}_amd64.deb" && scruple --version && scruple-gui --version && APPIMAGE_EXTRACT_AND_RUN=1 "/dist/Scruple-${TAG}-x86_64.AppImage" --version'
+
+          # Verify .deb install + CLI/GUI/AppImage launch on latest Ubuntu (host runner)
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "./dist/scruple_${VER}_amd64.deb"
+          scruple --version
+          scruple-gui --version
+          APPIMAGE_EXTRACT_AND_RUN=1 "./dist/Scruple-${TAG}-x86_64.AppImage" --version
 
       - name: Attest build provenance
         if: github.event.repository.private == false
@@ -199,8 +132,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run library unit tests
-        run: cargo test --release --lib --locked
+      - name: Run library & GUI unit tests
+        run: |
+          cargo test --release --lib --locked
+          cargo test --release -p scruple-gui --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
@@ -269,6 +204,17 @@ jobs:
           </plist>
           EOF
 
+          # Ad-hoc sign the app bundle inside-out so Contents/_CodeSignature seals
+          # Info.plist, Resources, and both Mach-O executables.
+          codesign --force --sign - "${APP}/Contents/MacOS/scruple"
+          codesign --force --sign - "${APP}/Contents/MacOS/scruple-gui"
+          codesign --force --sign - "${APP}"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+          # Smoke-test launching the bundled binary from `/` (Finder's working directory)
+          GUI_BIN="${PWD}/${APP}/Contents/MacOS/scruple-gui"
+          (cd / && "${GUI_BIN}" --version)
+
           ln -s /Applications staging/dmg/Applications
           hdiutil create \
             -volname "Scruple ${TAG}" \
@@ -315,8 +261,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run library unit tests
-        run: cargo test --release --lib --locked
+      - name: Run library & GUI unit tests
+        run: |
+          cargo test --release --lib --locked
+          cargo test --release -p scruple-gui --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
@@ -388,5 +336,11 @@ jobs:
           draft: true
           prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
+          body: |
+            ### macOS Installation Note (Unsigned / Ad-Hoc Signed Build)
+            Because these releases are ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper quarantines downloaded `.dmg` files. After dragging **Scruple.app** into `/Applications`, run once in Terminal before opening:
+            ```bash
+            xattr -cr /Applications/Scruple.app
+            ```
           files: |
             release-files/*

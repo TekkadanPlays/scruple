@@ -1,5 +1,5 @@
 //! Live mining & blockchain visualizer tab for `scruple-gui`:
-//! - Solo Miner "Best Roll" & Poisson Odds Radar
+//! - Solo Miner Poisson Odds Radar & Live Hashrate Telemetry
 //! - Network Hashrate & LWMA Block Cadence charts (60-block window)
 //! - On-Chain Rich List, Supply Concentration bar & 100-Block Miner Dominance
 //! - Live Block Pulse, Peer Activity & Coinbase Maturity countdowns
@@ -13,10 +13,11 @@ use eframe::egui::{
 };
 
 use scruple::params::{NetworkParams, TICKER};
-use scruple::pow::target_expected_hashes;
 use scruple::rpc::SpendableUtxo;
 
-use crate::snapshot::{BlockAnalyticsPoint, ChainAnalytics, RichListEntry, UiSnapshot};
+use crate::snapshot::{
+    target_expected_hashes, BlockAnalyticsPoint, ChainAnalytics, RichListEntry, UiSnapshot,
+};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     card, card_eyebrow, hairline, inset_well, metric_tile_grid, pill_badge, progress_bar,
@@ -182,19 +183,10 @@ fn segment_color(idx: usize, p: &Palette) -> Color32 {
 
 impl ScrupleApp {
     pub(crate) fn tab_visualizer(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
-        let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
         let is_mining = self.miner.running.load(Ordering::Relaxed)
-            || self.miner.single_running.load(Ordering::Relaxed)
-            || pool_active;
-        let pool_snap = if pool_active {
-            self.miner.pool_snapshot()
-        } else {
-            None
-        };
+            || self.miner.single_running.load(Ordering::Relaxed);
         let hps = self.miner.hashrate.load(Ordering::Relaxed);
         let total_hashes = self.miner.total_hashes.load(Ordering::Relaxed);
-        let best_diff = self.miner.best_difficulty.load(Ordering::Relaxed);
-        let large_pages = self.miner.using_large_pages.load(Ordering::Relaxed);
 
         let expected_hashes = target_expected_hashes(snap.target_bits).max(1.0);
         let net_hps = snap.analytics.current_implied_hashrate;
@@ -220,28 +212,14 @@ impl ScrupleApp {
                 } else {
                     "Idle".to_string()
                 };
-                let mode_tag = if let Some(ref ps) = pool_snap {
-                    if ps.pool_name.is_empty() {
-                        "Pool".to_string()
-                    } else {
-                        format!("Pool: {}", ps.pool_name)
-                    }
-                } else {
-                    "Solo".to_string()
-                };
                 let miner_sub = format!(
-                    "{mode_tag} · {} · {}t · {}",
+                    "{} · {}t",
                     if self.miner_full_mem {
                         "Full-Mem"
                     } else {
                         "Light"
                     },
                     self.miner_threads,
-                    if large_pages {
-                        "Large Pages"
-                    } else {
-                        "Std Pages"
-                    }
                 );
                 let net_val = fmt_hashrate(net_hps);
                 let net_sub = format!("~{} hashes / block", fmt_compact_num(expected_hashes));
@@ -303,16 +281,7 @@ impl ScrupleApp {
                 self.render_block_pulse_card(ui, snap, p);
 
                 // -------------------------------------------------------- #2 SOLO MINER ODDS RADAR
-                self.render_odds_radar_card(
-                    ui,
-                    p,
-                    is_mining,
-                    hps,
-                    total_hashes,
-                    best_diff,
-                    large_pages,
-                    expected_hashes,
-                );
+                self.render_odds_radar_card(ui, p, is_mining, hps, total_hashes, expected_hashes);
 
                 // -------------------------------------------------------- #3 HASHRATE & CADENCE CHARTS
                 if avail_w >= 820.0 {
@@ -484,7 +453,7 @@ impl ScrupleApp {
         });
     }
 
-    // ---------------------------------------------------------------- #2 Best Roll & Odds Radar
+    // ---------------------------------------------------------------- #2 Solo Miner Odds Radar
 
     #[allow(clippy::too_many_arguments)]
     fn render_odds_radar_card(
@@ -494,27 +463,29 @@ impl ScrupleApp {
         is_mining: bool,
         hps: u64,
         total_hashes: u64,
-        best_diff: u64,
-        large_pages: bool,
         expected_hashes: f64,
     ) {
-        let best_ratio = ((best_diff as f64) / expected_hashes).clamp(0.0, 1.0);
-        let best_pct = (best_diff as f64 / expected_hashes) * 100.0;
+        let session_prob = if total_hashes > 0 {
+            (1.0 - (-(total_hashes as f64) / expected_hashes).exp()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let session_pct = session_prob * 100.0;
 
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "Solo Miner Best Roll & Odds Radar");
+                card_eyebrow(ui, p, "Solo Miner Poisson Odds Radar");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     pill_badge(
                         ui,
                         p,
-                        if large_pages {
-                            "Large Pages: ON"
+                        if self.miner_full_mem {
+                            "Full-Mem 2 GB"
                         } else {
-                            "Standard Pages"
+                            "Light 256 MB"
                         },
-                        if large_pages { p.success } else { p.text_muted },
+                        if is_mining { p.success } else { p.text_muted },
                     );
                     pill_badge(
                         ui,
@@ -527,30 +498,30 @@ impl ScrupleApp {
 
             ui.add_space(10.0);
 
-            // Best Roll Meter
+            // Cumulative Session Odds Meter
             inset_well(ui, p, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Closest Roll This Session:")
+                        RichText::new("Cumulative Session Block Odds:")
                             .font(FontId::new(12.5, font_semibold()))
                             .color(p.text_secondary),
                     );
-                    let best_txt = if best_diff > 0 {
+                    let session_txt = if total_hashes > 0 {
                         format!(
-                            "1 in {}  ({:.1}% of {} block target)",
-                            fmt_compact_num(best_diff as f64),
-                            best_pct,
-                            fmt_compact_num(expected_hashes)
+                            "{:.2}% across {} hashes ({:.1}% of 1 expected block)",
+                            session_pct,
+                            fmt_compact_num(total_hashes as f64),
+                            (total_hashes as f64 / expected_hashes) * 100.0
                         )
                     } else {
                         "No hashes yet — start mining on Overview".into()
                     };
                     ui.label(
-                        RichText::new(best_txt)
+                        RichText::new(session_txt)
                             .font(FontId::new(12.5, font_bold()))
-                            .color(if best_pct >= 50.0 {
+                            .color(if session_pct >= 50.0 {
                                 p.success
-                            } else if best_diff > 0 {
+                            } else if total_hashes > 0 {
                                 p.accent
                             } else {
                                 p.text_muted
@@ -561,8 +532,8 @@ impl ScrupleApp {
                 progress_bar(
                     ui,
                     p,
-                    best_ratio as f32,
-                    if best_pct >= 50.0 {
+                    session_prob as f32,
+                    if session_pct >= 50.0 {
                         p.success
                     } else {
                         p.accent
@@ -1258,6 +1229,7 @@ mod tests {
 
     #[test]
     fn supply_segments_never_double_count_top5_solo_miners() {
+        // 5 solo-mined 1-XSL addresses all in Top 5: must sum to 100%, never 200%.
         let five_solo: Vec<Utxo> = (1u8..=5)
             .map(|i| Utxo {
                 txid: [i; 32],
@@ -1280,6 +1252,7 @@ mod tests {
         assert_eq!(seg_total, analytics.total_supply_grains);
         assert_eq!(segs.len(), 5);
 
+        // Mixed 20 addresses: whales, fee-bearing solo miners outside Top 5, non-coinbase 1 XSL.
         let mut mixed = vec![
             Utxo {
                 txid: [0xAA; 32],
@@ -1375,8 +1348,8 @@ mod tests {
         let utxos = vec![
             mk(95, true, false, BLOCK_REWARD),
             mk(92, true, false, BLOCK_REWARD + 500),
-            mk(94, false, false, 10_000),
-            mk(10, true, true, BLOCK_REWARD),
+            mk(94, false, false, 10_000),     // non-coinbase ignored
+            mk(10, true, true, BLOCK_REWARD), // mature ignored
         ];
         let collected = collect_immature_coinbases(&utxos, 96, 20);
         assert_eq!(

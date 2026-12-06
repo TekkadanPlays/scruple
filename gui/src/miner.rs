@@ -14,6 +14,7 @@ use scruple::pool::{
 use scruple::pow::{RandomXMiner, RandomXMode};
 use serde::{Deserialize, Serialize};
 
+use crate::power::ActivityGuard;
 use crate::wallet_store::{
     resolve_unused_mining_address, rotate_mining_address_after_block, ActiveWallet,
 };
@@ -119,7 +120,8 @@ impl MinerControl {
     }
 }
 
-/// Returns `true` if `hash` is already known used in `known_used`, live UTXOs, or mempool outputs.
+/// Returns `true` if `hash` is already known used in `known_used`, live UTXOs, persistent
+/// ever-seen confirmed outputs (`SEEN_ADDRS_TABLE`), or mempool outputs.
 pub fn is_addr_used_on_node(
     ctx: &NodeContext,
     known_used: &HashSet<Hash32>,
@@ -129,7 +131,8 @@ pub fn is_addr_used_on_node(
         return true;
     }
     let chain = ctx.chain.lock().unwrap();
-    if !chain.utxos_for_addresses(&[*hash]).is_empty() {
+    if !chain.utxos_for_addresses(&[*hash]).is_empty() || !chain.seen_addresses(&[*hash]).is_empty()
+    {
         return true;
     }
     chain
@@ -205,6 +208,10 @@ pub fn spawn_continuous_miner(
     miner_ctrl.best_difficulty.store(0, Ordering::Relaxed);
 
     thread::spawn(move || {
+        // Hold macOS App Nap & idle-system-sleep inhibition for the entire
+        // lifetime of the mining worker so background mining never stalls.
+        let _activity_guard = ActivityGuard::begin_mining();
+
         let initial_payout = match prepare_mining_payout(&ctx, &active_wallet, &known_used) {
             Ok(p) => p,
             Err(e) => {
@@ -378,6 +385,10 @@ pub fn spawn_single_block_miner(
     full_mem: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        // Hold macOS App Nap & idle-system-sleep inhibition for the entire
+        // lifetime of the single-block mine.
+        let _activity_guard = ActivityGuard::begin_mining();
+
         let initial_payout = match prepare_mining_payout(&ctx, &active_wallet, &known_used) {
             Ok(p) => p,
             Err(e) => {
@@ -531,6 +542,10 @@ pub fn spawn_gui_pool_miner(
             miner_ctrl.clear_active_payout();
             return;
         }
+
+        // Hold macOS App Nap & idle-system-sleep inhibition for the entire
+        // lifetime of the pool mining worker so background mining never stalls.
+        let _activity_guard = ActivityGuard::begin_mining();
 
         let stop = Arc::new(AtomicBool::new(false));
         let tel_bridge = Arc::clone(&tel);
