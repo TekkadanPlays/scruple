@@ -123,7 +123,7 @@ jobs:
           Homepage: https://scruple.money
           Description: Scruple (XSL) post-quantum cryptocurrency full node and desktop wallet
            Minimalist, post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency
-           node (scruple) and pure-Rust desktop wallet/miner (scruple-gui).
+           node (scruple) and pure-Rust desktop wallet, visualizer, and solo/pool miner (scruple-gui).
           EOF
 
           dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/scruple_${VER}_amd64.deb"
