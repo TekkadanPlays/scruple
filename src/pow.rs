@@ -492,15 +492,18 @@ pub fn hash_difficulty_approx(hash: &Hash32) -> u64 {
     }
 }
 
-/// Expected number of RandomX hashes (`2^256 / target`) required on average to meet `target_bits`.
+/// Expected number of RandomX hashes required on average to meet `target_bits`,
+/// computed via `work_from_bits`. Returns `0.0` on invalid or negative-mantissa target bits.
 pub fn target_expected_hashes(target_bits: u32) -> f64 {
-    let exp = (target_bits >> 24) as i32;
-    let mantissa = (target_bits & 0x007f_ffff) as f64;
-    if mantissa <= 0.0 || exp <= 0 || exp > 32 {
+    let Ok(work) = work_from_bits(target_bits) else {
         return 0.0;
+    };
+    let two64 = 2.0_f64.powi(64);
+    let mut acc = 0.0_f64;
+    for &limb in work.0.iter().rev() {
+        acc = acc * two64 + (limb as f64);
     }
-    let power = 280 - 8 * exp;
-    (2.0_f64).powi(power) / mantissa
+    acc
 }
 
 trait RxAllocBackend {

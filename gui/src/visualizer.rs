@@ -12,10 +12,11 @@ use eframe::egui::{
     RichText, Sense, Stroke, Ui, Vec2,
 };
 
-use scruple::params::{NetworkParams, BLOCK_REWARD, TICKER};
+use scruple::params::{NetworkParams, TICKER};
 use scruple::pow::target_expected_hashes;
+use scruple::rpc::SpendableUtxo;
 
-use crate::snapshot::{BlockAnalyticsPoint, UiSnapshot};
+use crate::snapshot::{BlockAnalyticsPoint, ChainAnalytics, RichListEntry, UiSnapshot};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     card, card_eyebrow, hairline, inset_well, metric_tile_grid, pill_badge, progress_bar,
@@ -64,6 +65,110 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn fmt_target_compact(secs: u64) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        fmt_duration_short(secs)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupplyColorSlot {
+    TopRank(usize),
+    Other,
+    Solo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupplySegment {
+    pub label: String,
+    pub grains: u64,
+    pub color_slot: SupplyColorSlot,
+}
+
+/// Partition `a.total_supply_grains` cleanly across Top-5 holders, non-Top-5 single-block solo
+/// coinbases, and all remaining addresses so segments never overlap or exceed 100%.
+pub(crate) fn compute_supply_segments(a: &ChainAnalytics) -> Vec<SupplySegment> {
+    let top5_sum: u64 = a.rich_list.iter().take(5).map(|r| r.balance).sum();
+    let solo_sum: u64 = a.non_top5_solo_grains;
+    let other_sum: u64 = a
+        .total_supply_grains
+        .saturating_sub(top5_sum.saturating_add(solo_sum));
+
+    let mut segments = Vec::new();
+    for (i, r) in a.rich_list.iter().take(5).enumerate() {
+        segments.push(SupplySegment {
+            label: format!("#{} ({})", i + 1, short(&r.address, 8)),
+            grains: r.balance,
+            color_slot: SupplyColorSlot::TopRank(i),
+        });
+    }
+    if other_sum > 0 {
+        segments.push(SupplySegment {
+            label: "Other addresses".into(),
+            grains: other_sum,
+            color_slot: SupplyColorSlot::Other,
+        });
+    }
+    if solo_sum > 0 {
+        segments.push(SupplySegment {
+            label: format!("1-block solo ({})", a.non_top5_solo_addresses),
+            grains: solo_sum,
+            color_slot: SupplyColorSlot::Solo,
+        });
+    }
+    segments
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RichPattern {
+    SoloBlock,
+    StaticMiner,
+    MinerAndWallet,
+    Active,
+}
+
+pub(crate) fn classify_rich_pattern(r: &RichListEntry) -> RichPattern {
+    if r.utxo_count == 1 && r.coinbase_utxo_count == 1 {
+        RichPattern::SoloBlock
+    } else if r.utxo_count >= 2 && r.coinbase_utxo_count == r.utxo_count {
+        RichPattern::StaticMiner
+    } else if r.coinbase_utxo_count > 0 {
+        RichPattern::MinerAndWallet
+    } else {
+        RichPattern::Active
+    }
+}
+
+/// Collect immature coinbase UTXOs sorted deterministically from soonest-to-mature (lowest height)
+/// to newest.
+pub(crate) fn collect_immature_coinbases(
+    utxos: &[SpendableUtxo],
+    tip_height: u64,
+    maturity: u64,
+) -> Vec<(u64, u64, u64)> {
+    let next_h = tip_height.saturating_add(1);
+    let mut immature: Vec<_> = utxos
+        .iter()
+        .filter(|u| !u.mature && u.utxo.is_coinbase)
+        .collect();
+    immature.sort_by(|a, b| {
+        a.outpoint
+            .height
+            .cmp(&b.outpoint.height)
+            .then_with(|| a.outpoint.tx_index.cmp(&b.outpoint.tx_index))
+            .then_with(|| a.outpoint.out_index.cmp(&b.outpoint.out_index))
+    });
+    immature
+        .into_iter()
+        .map(|u| {
+            let confs = next_h.saturating_sub(u.outpoint.height);
+            (u.outpoint.height, confs.min(maturity), u.utxo.output.amount)
+        })
+        .collect()
+}
+
 fn segment_color(idx: usize, p: &Palette) -> Color32 {
     match idx % 6 {
         0 => p.accent,
@@ -77,8 +182,10 @@ fn segment_color(idx: usize, p: &Palette) -> Color32 {
 
 impl ScrupleApp {
     pub(crate) fn tab_visualizer(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
-        let is_mining = self.miner.running.load(Ordering::Relaxed);
         let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
+        let is_mining = self.miner.running.load(Ordering::Relaxed)
+            || self.miner.single_running.load(Ordering::Relaxed)
+            || pool_active;
         let pool_snap = if pool_active {
             self.miner.pool_snapshot()
         } else {
@@ -146,13 +253,14 @@ impl ScrupleApp {
                 } else {
                     "Start miner on Overview".into()
                 };
-                let cad_val = fmt_duration_short(avg_cadence);
-                let cad_sub = format!(
-                    "Target 5m 00s · {} blocks",
-                    snap.analytics.block_series.len()
-                );
                 let target_block_time =
                     NetworkParams::for_network(self.network).target_block_time_secs;
+                let cad_val = fmt_duration_short(avg_cadence);
+                let cad_sub = format!(
+                    "Target {} · {} blocks",
+                    fmt_duration_short(target_block_time),
+                    snap.analytics.block_series.len()
+                );
                 let cad_col = if avg_cadence <= target_block_time + 30 {
                     p.success
                 } else {
@@ -252,16 +360,7 @@ impl ScrupleApp {
         };
 
         let maturity = net_params.coinbase_maturity;
-        let next_h = snap.height.saturating_add(1);
-        let immature_coins: Vec<(u64, u64, u64)> = snap
-            .utxos
-            .iter()
-            .filter(|u| !u.mature && u.utxo.is_coinbase)
-            .map(|u| {
-                let confs = next_h.saturating_sub(u.outpoint.height);
-                (u.outpoint.height, confs.min(maturity), u.utxo.output.amount)
-            })
-            .collect();
+        let immature_coins = collect_immature_coinbases(&snap.utxos, snap.height, maturity);
 
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
@@ -364,6 +463,22 @@ impl ScrupleApp {
                         let frac = (*confs as f32 / maturity.max(1) as f32).clamp(0.0, 1.0);
                         progress_bar(ui, p, frac, p.warning, 6.0);
                     });
+                }
+                if immature_coins.len() > 4 {
+                    let remaining = immature_coins.len() - 4;
+                    let rem_grains: u64 = immature_coins[4..]
+                        .iter()
+                        .map(|(_, _, amt)| *amt)
+                        .fold(0u64, u64::saturating_add);
+                    ui.label(
+                        RichText::new(format!(
+                            "+{remaining} more immature reward{} ({} {TICKER})",
+                            if remaining == 1 { "" } else { "s" },
+                            fmt_xsl(rem_grains)
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Proportional))
+                        .color(p.text_muted),
+                    );
                 }
             }
         });
@@ -693,11 +808,21 @@ impl ScrupleApp {
     // ---------------------------------------------------------------- #3 Block Interval Cadence
 
     fn render_block_cadence_card(&self, ui: &mut Ui, series: &[BlockAnalyticsPoint], p: &Palette) {
+        let target_secs = NetworkParams::for_network(self.network)
+            .target_block_time_secs
+            .max(1);
+        let target_compact = fmt_target_compact(target_secs);
+        let target_short = fmt_duration_short(target_secs);
+
         card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "Block Interval Cadence vs 5m Target");
+                card_eyebrow(
+                    ui,
+                    p,
+                    &format!("Block Interval Cadence vs {target_compact} Target"),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    pill_badge(ui, p, "Target 5m 00s", p.success);
+                    pill_badge(ui, p, &format!("Target {target_short}"), p.success);
                 });
             });
             ui.add_space(10.0);
@@ -715,7 +840,10 @@ impl ScrupleApp {
                 egui::StrokeKind::Inside,
             );
 
-            let bars: Vec<&BlockAnalyticsPoint> = series.iter().skip(1).collect();
+            let bars: Vec<(&BlockAnalyticsPoint, u64)> = series
+                .iter()
+                .filter_map(|b| b.interval_secs.map(|iv| (b, iv)))
+                .collect();
             if bars.is_empty() {
                 painter.text(
                     rect.center(),
@@ -727,31 +855,31 @@ impl ScrupleApp {
                 return;
             }
 
-            let target_secs = NetworkParams::for_network(self.network).target_block_time_secs;
             let inner = rect.shrink2(Vec2::new(10.0, 14.0));
+            let max_cap = target_secs.saturating_mul(6).max(60);
             let max_secs = bars
                 .iter()
-                .map(|b| b.interval_secs)
+                .map(|(_, iv)| *iv)
                 .max()
                 .unwrap_or(target_secs)
-                .max(target_secs * 2)
-                .min(1800) as f32;
+                .max(target_secs.saturating_mul(2))
+                .min(max_cap) as f32;
 
             let n = bars.len() as f32;
             let slot_w = inner.width() / n;
             let bar_w = (slot_w - 2.0).max(2.0);
 
-            for (i, b) in bars.iter().enumerate() {
-                let clamped = (b.interval_secs as f32).min(max_secs);
+            for (i, (_, iv)) in bars.iter().enumerate() {
+                let clamped = (*iv as f32).min(max_secs);
                 let h = ((clamped / max_secs) * inner.height()).max(2.0);
                 let x = inner.min.x + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
                 let bar_rect = Rect::from_min_max(
                     Pos2::new(x, inner.max.y - h),
                     Pos2::new(x + bar_w, inner.max.y),
                 );
-                let col = if b.interval_secs <= target_secs {
+                let col = if *iv <= target_secs {
                     p.success
-                } else if b.interval_secs <= target_secs * 2 {
+                } else if *iv <= target_secs.saturating_mul(2) {
                     p.warning
                 } else {
                     p.danger
@@ -759,7 +887,7 @@ impl ScrupleApp {
                 painter.rect_filled(bar_rect, CornerRadius::same(2), col);
             }
 
-            // 5-minute target reference line
+            // Network target reference line
             let target_y = inner.max.y - (target_secs as f32 / max_secs) * inner.height();
             painter.line_segment(
                 [
@@ -771,7 +899,7 @@ impl ScrupleApp {
             painter.text(
                 Pos2::new(inner.max.x - 2.0, target_y - 3.0),
                 egui::Align2::RIGHT_BOTTOM,
-                "5m target",
+                format!("{target_compact} target"),
                 FontId::new(9.5, FontFamily::Monospace),
                 p.text_secondary,
             );
@@ -779,11 +907,11 @@ impl ScrupleApp {
             if let Some(pos) = resp.hover_pos() {
                 let idx = ((pos.x - inner.min.x) / slot_w).floor() as isize;
                 if idx >= 0 && (idx as usize) < bars.len() {
-                    let b = bars[idx as usize];
+                    let (b, iv) = bars[idx as usize];
                     resp.on_hover_text(format!(
                         "Block #{}\nInterval: {}\nTxs: {} ({} B)\nMiner: {}",
                         b.height,
-                        fmt_duration_short(b.interval_secs),
+                        fmt_duration_short(iv),
                         b.tx_count,
                         b.bytes,
                         short(&b.miner_address, 12)
@@ -814,7 +942,7 @@ impl ScrupleApp {
                     pill_badge(
                         ui,
                         p,
-                        &format!("{} single-XSL addrs", a.single_coin_addresses),
+                        &format!("{} solo-block addrs", a.single_coin_addresses),
                         p.success,
                     );
                 });
@@ -822,47 +950,31 @@ impl ScrupleApp {
 
             ui.add_space(10.0);
 
-            // Stacked horizontal concentration bar (Top 5 + Other Multi + 1-XSL Solo)
-            let top5_sum: u64 = a.rich_list.iter().take(5).map(|r| r.balance).sum();
-            let solo_sum: u64 = (a.single_coin_addresses as u64).saturating_mul(BLOCK_REWARD);
-            let other_sum: u64 = a
-                .total_supply_grains
-                .saturating_sub(top5_sum.saturating_add(solo_sum));
-
-            let mut segments: Vec<(String, u64, Color32)> = Vec::new();
-            for (i, r) in a.rich_list.iter().take(5).enumerate() {
-                segments.push((
-                    format!("#{} ({})", i + 1, short(&r.address, 8)),
-                    r.balance,
-                    segment_color(i, p),
-                ));
-            }
-            if other_sum > 0 {
-                segments.push(("Other multi-UTXO".into(), other_sum, p.text_muted));
-            }
-            if solo_sum > 0 {
-                segments.push((
-                    format!("1-XSL rotating ({})", a.single_coin_addresses),
-                    solo_sum,
-                    p.success,
-                ));
-            }
+            // Stacked horizontal concentration bar (Top 5 + Other + non-Top-5 1-block Solo)
+            let segments = compute_supply_segments(a);
+            let seg_color = |slot: SupplyColorSlot| -> Color32 {
+                match slot {
+                    SupplyColorSlot::TopRank(i) => segment_color(i, p),
+                    SupplyColorSlot::Other => p.text_muted,
+                    SupplyColorSlot::Solo => p.success,
+                }
+            };
 
             let bar_w = ui.available_width().max(160.0);
             let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 18.0), Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(bar_rect, CornerRadius::same(6), p.bg_inset);
             let mut cursor_x = bar_rect.min.x;
-            for (_lbl, grains, col) in &segments {
-                let frac = (*grains as f64 / total).clamp(0.0, 1.0) as f32;
-                let w = (bar_rect.width() * frac).max(if *grains > 0 { 2.0 } else { 0.0 });
+            for seg in &segments {
+                let frac = (seg.grains as f64 / total).clamp(0.0, 1.0) as f32;
+                let w = (bar_rect.width() * frac).max(if seg.grains > 0 { 2.0 } else { 0.0 });
                 let x1 = (cursor_x + w).min(bar_rect.max.x);
                 if x1 > cursor_x {
                     let seg_r = Rect::from_min_max(
                         Pos2::new(cursor_x, bar_rect.min.y),
                         Pos2::new(x1, bar_rect.max.y),
                     );
-                    painter.rect_filled(seg_r, CornerRadius::same(2), *col);
+                    painter.rect_filled(seg_r, CornerRadius::same(2), seg_color(seg.color_slot));
                 }
                 cursor_x = x1;
             }
@@ -870,20 +982,20 @@ impl ScrupleApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
-                for (lbl, grains, col) in &segments {
-                    let pct = (*grains as f64 / total) * 100.0;
+                for seg in &segments {
+                    let pct = (seg.grains as f64 / total) * 100.0;
                     let mut job = egui::text::LayoutJob::default();
                     job.append(
                         "● ",
                         0.0,
                         egui::TextFormat {
                             font_id: FontId::new(11.0, FontFamily::Proportional),
-                            color: *col,
+                            color: seg_color(seg.color_slot),
                             ..Default::default()
                         },
                     );
                     job.append(
-                        &format!("{lbl}: {pct:.1}%"),
+                        &format!("{}: {pct:.1}%", seg.label),
                         0.0,
                         egui::TextFormat {
                             font_id: FontId::new(11.0, FontFamily::Proportional),
@@ -960,8 +1072,13 @@ impl ScrupleApp {
             ui.add_space(8.0);
 
             if a.rich_list.is_empty() {
+                let msg = if a.utxo_scan_deferred {
+                    "Syncing blocks — rich list populates once Initial Block Download completes."
+                } else {
+                    "No UTXOs indexed yet."
+                };
                 ui.label(
-                    RichText::new("No UTXOs indexed yet.")
+                    RichText::new(msg)
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(p.text_muted),
                 );
@@ -1108,22 +1225,11 @@ impl ScrupleApp {
                                     Vec2::new(c_pat, 20.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        let min_cb =
-                                            (r.utxo_count as u64).saturating_mul(BLOCK_REWARD);
-                                        let max_cb = (r.utxo_count as u64)
-                                            .saturating_mul(BLOCK_REWARD + 10_000_000);
-                                        let is_static_miner = r.utxo_count >= 2
-                                            && r.balance >= min_cb
-                                            && r.balance <= max_cb;
-                                        let (tag, col) = if is_static_miner {
-                                            ("Static Miner", p.warning)
-                                        } else if r.utxo_count == 1
-                                            && r.balance >= BLOCK_REWARD
-                                            && r.balance <= BLOCK_REWARD + 10_000_000
-                                        {
-                                            ("Solo Block", p.success)
-                                        } else {
-                                            ("Active", p.info)
+                                        let (tag, col) = match classify_rich_pattern(r) {
+                                            RichPattern::SoloBlock => ("Solo Block", p.success),
+                                            RichPattern::StaticMiner => ("Static Miner", p.warning),
+                                            RichPattern::MinerAndWallet => ("Miner + Tx", p.accent),
+                                            RichPattern::Active => ("Active", p.info),
                                         };
                                         pill_badge(ui, p, tag, col);
                                     },
@@ -1138,5 +1244,147 @@ impl ScrupleApp {
                 self.set_ok(format!("Copied address {}", short(&addr, 12)));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scruple::crypto::format_address;
+    use scruple::params::BLOCK_REWARD;
+    use scruple::types::{OutPoint, Output, Utxo};
+
+    use crate::snapshot::compute_utxo_analytics;
+
+    #[test]
+    fn supply_segments_never_double_count_top5_solo_miners() {
+        let five_solo: Vec<Utxo> = (1u8..=5)
+            .map(|i| Utxo {
+                txid: [i; 32],
+                output: Output::new_v1([i; 32], BLOCK_REWARD),
+                is_coinbase: true,
+            })
+            .collect();
+        let summary = compute_utxo_analytics(five_solo);
+        let analytics = ChainAnalytics {
+            total_supply_grains: summary.total_supply_grains,
+            unique_funded_addresses: summary.unique_funded_addresses,
+            single_coin_addresses: summary.single_coin_addresses,
+            non_top5_solo_addresses: summary.non_top5_solo_addresses,
+            non_top5_solo_grains: summary.non_top5_solo_grains,
+            rich_list: summary.rich_list,
+            ..Default::default()
+        };
+        let segs = compute_supply_segments(&analytics);
+        let seg_total: u64 = segs.iter().map(|s| s.grains).sum();
+        assert_eq!(seg_total, analytics.total_supply_grains);
+        assert_eq!(segs.len(), 5);
+
+        let mut mixed = vec![
+            Utxo {
+                txid: [0xAA; 32],
+                output: Output::new_v1([0xAA; 32], 50 * BLOCK_REWARD),
+                is_coinbase: false,
+            },
+            Utxo {
+                txid: [0xBB; 32],
+                output: Output::new_v1([0xBB; 32], BLOCK_REWARD),
+                is_coinbase: false,
+            },
+        ];
+        for i in 1u8..=18 {
+            mixed.push(Utxo {
+                txid: [i; 32],
+                output: Output::new_v1([i; 32], BLOCK_REWARD + (i as u64) * 1_000),
+                is_coinbase: true,
+            });
+        }
+        let s2 = compute_utxo_analytics(mixed);
+        let a2 = ChainAnalytics {
+            total_supply_grains: s2.total_supply_grains,
+            unique_funded_addresses: s2.unique_funded_addresses,
+            single_coin_addresses: s2.single_coin_addresses,
+            non_top5_solo_addresses: s2.non_top5_solo_addresses,
+            non_top5_solo_grains: s2.non_top5_solo_grains,
+            rich_list: s2.rich_list,
+            ..Default::default()
+        };
+        let segs2 = compute_supply_segments(&a2);
+        let seg2_total: u64 = segs2.iter().map(|s| s.grains).sum();
+        assert_eq!(seg2_total, a2.total_supply_grains);
+        assert!(segs2.iter().any(|s| s.color_slot == SupplyColorSlot::Solo));
+        assert!(segs2.iter().any(|s| s.color_slot == SupplyColorSlot::Other));
+    }
+
+    #[test]
+    fn classify_rich_pattern_uses_coinbase_count_not_amount_heuristic() {
+        let addr = format_address(1, &[0x42; 32]);
+        assert_eq!(
+            classify_rich_pattern(&RichListEntry {
+                address: addr.clone(),
+                balance: BLOCK_REWARD,
+                utxo_count: 1,
+                coinbase_utxo_count: 0,
+            }),
+            RichPattern::Active
+        );
+        assert_eq!(
+            classify_rich_pattern(&RichListEntry {
+                address: addr.clone(),
+                balance: BLOCK_REWARD + 25_000_000,
+                utxo_count: 1,
+                coinbase_utxo_count: 1,
+            }),
+            RichPattern::SoloBlock
+        );
+        assert_eq!(
+            classify_rich_pattern(&RichListEntry {
+                address: addr.clone(),
+                balance: 3 * BLOCK_REWARD,
+                utxo_count: 3,
+                coinbase_utxo_count: 3,
+            }),
+            RichPattern::StaticMiner
+        );
+        assert_eq!(
+            classify_rich_pattern(&RichListEntry {
+                address: addr,
+                balance: 5 * BLOCK_REWARD,
+                utxo_count: 3,
+                coinbase_utxo_count: 2,
+            }),
+            RichPattern::MinerAndWallet
+        );
+    }
+
+    #[test]
+    fn immature_coinbases_sorted_soonest_first_and_fmt_target_compact() {
+        let mk = |h: u64, coinbase: bool, mature: bool, amt: u64| SpendableUtxo {
+            outpoint: OutPoint {
+                height: h,
+                tx_index: 0,
+                out_index: 0,
+            },
+            utxo: Utxo {
+                txid: [h as u8; 32],
+                output: Output::new_v1([0x11; 32], amt),
+                is_coinbase: coinbase,
+            },
+            mature,
+        };
+        let utxos = vec![
+            mk(95, true, false, BLOCK_REWARD),
+            mk(92, true, false, BLOCK_REWARD + 500),
+            mk(94, false, false, 10_000),
+            mk(10, true, true, BLOCK_REWARD),
+        ];
+        let collected = collect_immature_coinbases(&utxos, 96, 20);
+        assert_eq!(
+            collected,
+            vec![(92, 5, BLOCK_REWARD + 500), (95, 2, BLOCK_REWARD)]
+        );
+        assert_eq!(fmt_target_compact(300), "5m");
+        assert_eq!(fmt_target_compact(90), "1m 30s");
+        assert_eq!(fmt_target_compact(45), "45s");
     }
 }
