@@ -78,6 +78,12 @@ fn segment_color(idx: usize, p: &Palette) -> Color32 {
 impl ScrupleApp {
     pub(crate) fn tab_visualizer(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         let is_mining = self.miner.running.load(Ordering::Relaxed);
+        let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
+        let pool_snap = if pool_active {
+            self.miner.pool_snapshot()
+        } else {
+            None
+        };
         let hps = self.miner.hashrate.load(Ordering::Relaxed);
         let total_hashes = self.miner.total_hashes.load(Ordering::Relaxed);
         let best_diff = self.miner.best_difficulty.load(Ordering::Relaxed);
@@ -107,8 +113,17 @@ impl ScrupleApp {
                 } else {
                     "Idle".to_string()
                 };
+                let mode_tag = if let Some(ref ps) = pool_snap {
+                    if ps.pool_name.is_empty() {
+                        "Pool".to_string()
+                    } else {
+                        format!("Pool: {}", ps.pool_name)
+                    }
+                } else {
+                    "Solo".to_string()
+                };
                 let miner_sub = format!(
-                    "{} · {}t · {}",
+                    "{mode_tag} · {} · {}t · {}",
                     if self.miner_full_mem {
                         "Full-Mem"
                     } else {

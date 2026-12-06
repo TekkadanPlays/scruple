@@ -3,6 +3,7 @@ pub mod codec;
 pub mod crypto;
 pub mod p2p;
 pub mod params;
+pub mod pool;
 pub mod pow;
 pub mod rpc;
 pub mod storage;
