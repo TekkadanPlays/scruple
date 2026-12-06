@@ -25,6 +25,8 @@ pub struct MinerControl {
     pub hashrate: AtomicU64,
     pub blocks_found: AtomicU64,
     pub total_hashes: AtomicU64,
+    pub best_difficulty: Arc<AtomicU64>,
+    pub using_large_pages: AtomicBool,
     pub initializing_dataset: AtomicBool,
     active_payout: Mutex<Option<ActivePayoutInfo>>,
     last_event: Mutex<Option<(bool, String)>>,
@@ -39,6 +41,8 @@ impl MinerControl {
             hashrate: AtomicU64::new(0),
             blocks_found: AtomicU64::new(0),
             total_hashes: AtomicU64::new(0),
+            best_difficulty: Arc::new(AtomicU64::new(0)),
+            using_large_pages: AtomicBool::new(false),
             initializing_dataset: AtomicBool::new(false),
             active_payout: Mutex::new(None),
             last_event: Mutex::new(None),
@@ -149,6 +153,7 @@ pub fn spawn_continuous_miner(
         RandomXMode::Light
     };
     miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
+    miner_ctrl.best_difficulty.store(0, Ordering::Relaxed);
 
     thread::spawn(move || {
         let initial_payout = match prepare_mining_payout(&ctx, &active_wallet, &known_used) {
@@ -211,6 +216,9 @@ pub fn spawn_continuous_miner(
                 continue;
             }
             miner_ctrl
+                .using_large_pages
+                .store(rx_miner.using_large_pages(), Ordering::Relaxed);
+            miner_ctrl
                 .initializing_dataset
                 .store(false, Ordering::Relaxed);
 
@@ -239,12 +247,13 @@ pub fn spawn_continuous_miner(
                 })
             };
 
-            let solved = rx_miner.mine_header(
+            let solved = rx_miner.mine_header_with_best_diff(
                 seed,
                 block.header.clone(),
                 threads,
                 Arc::clone(&template_cancel),
                 Arc::clone(&hash_counter),
+                Some(Arc::clone(&miner_ctrl.best_difficulty)),
             );
             watcher_done.store(true, Ordering::SeqCst);
             let _ = watcher_handle.join();
@@ -357,6 +366,9 @@ pub fn spawn_single_block_miner(
                 miner_ctrl.push_event(true, "RandomX initialization failed while mining 1 block.");
                 break;
             }
+            miner_ctrl
+                .using_large_pages
+                .store(rx.using_large_pages(), Ordering::Relaxed);
             miner_ctrl
                 .initializing_dataset
                 .store(false, Ordering::Relaxed);

@@ -12,6 +12,7 @@ mod snapshot;
 mod theme;
 mod ui_kit;
 mod views;
+mod visualizer;
 mod wallet_store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -287,6 +288,7 @@ pub(crate) enum Tab {
     Send,
     Receive,
     Multisig,
+    Visualizer,
     Node,
 }
 
@@ -1354,6 +1356,7 @@ impl eframe::App for ScrupleApp {
                     Tab::Send => self.tab_send(ui, &snap, &palette),
                     Tab::Receive => self.tab_receive(ui, &snap, &palette),
                     Tab::Multisig => self.tab_multisig(ui, &palette),
+                    Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
                     Tab::Node => self.tab_node(ui, &snap, &palette),
                 }
             });
@@ -1437,6 +1440,7 @@ fn parse_tab(tab_str: &str) -> Tab {
         "send" => Tab::Send,
         "receive" => Tab::Receive,
         "multisig" | "cosign" => Tab::Multisig,
+        "visualizer" | "charts" | "richlist" => Tab::Visualizer,
         "node" | "blocks" | "peers" => Tab::Node,
         _ => Tab::Overview,
     }

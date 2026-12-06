@@ -10,6 +10,8 @@ use eframe::egui;
 use scruple::chain::MempoolEntry;
 use scruple::crypto::{format_address, Hash32};
 use scruple::p2p::{BanInfo, NodeContext, PeerInfo};
+use scruple::params::BLOCK_REWARD;
+use scruple::pow::target_expected_hashes;
 use scruple::rpc::{HistoryInput, HistoryOutput, SpendableUtxo};
 use scruple::types::{Block, OutPoint, Output, Transaction, Utxo};
 use scruple::wallet::{TxDirection, TxHistoryEntry, WalletBalance};
@@ -74,6 +76,46 @@ pub struct ChainTxHistoryRow {
     pub raw_hex: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct RichListEntry {
+    pub address: String,
+    pub balance: u64,
+    pub utxo_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockAnalyticsPoint {
+    pub height: u64,
+    pub timestamp: u64,
+    pub interval_secs: u64,
+    pub target_bits: u32,
+    pub expected_hashes: f64,
+    pub implied_hashrate: f64,
+    pub tx_count: usize,
+    pub bytes: usize,
+    pub miner_address: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MinerDominanceEntry {
+    pub address: String,
+    pub blocks_won: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChainAnalytics {
+    pub total_supply_grains: u64,
+    pub unique_funded_addresses: usize,
+    pub single_coin_addresses: usize,
+    pub rich_list: Vec<RichListEntry>,
+    pub block_series: Vec<BlockAnalyticsPoint>,
+    pub recent_dominance: Vec<MinerDominanceEntry>,
+    pub dominance_window: usize,
+    pub unique_recent_miners: usize,
+    pub avg_block_interval_secs: f64,
+    pub current_implied_hashrate: f64,
+}
+
 #[derive(Clone, Default)]
 pub struct UiSnapshot {
     pub height: u64,
@@ -107,6 +149,7 @@ pub struct UiSnapshot {
     pub known_peers: Vec<String>,
     pub ban_list: Vec<BanInfo>,
     pub dandelion_stem_len: usize,
+    pub analytics: ChainAnalytics,
 }
 
 /// Summary of live mempool transactions touching the active wallet.
@@ -607,12 +650,13 @@ pub fn spawn_snapshot_worker(
 
                     if last_tip != Some(tip) {
                         next_snap.tip_hash = hex::encode(tip);
-                        next_snap.recent_blocks = c
-                            .recent_blocks(30)
-                            .into_iter()
+                        let raw_recent = c.recent_blocks(100);
+                        next_snap.recent_blocks = raw_recent
+                            .iter()
+                            .take(30)
                             .map(|(h, b)| {
                                 (
-                                    h,
+                                    *h,
                                     hex::encode(b.header.block_hash()),
                                     b.transactions.len(),
                                     b.to_bytes().len(),
@@ -620,6 +664,124 @@ pub fn spawn_snapshot_worker(
                                 )
                             })
                             .collect();
+
+                        // Compute ChainAnalytics (rich list, 60-block cadence/hashrate, 100-block miner dominance)
+                        let mut addr_totals: HashMap<(u8, Hash32), (u64, usize)> = HashMap::new();
+                        let mut total_supply_grains: u64 = 0;
+                        for (_op, u) in c.utxos() {
+                            total_supply_grains =
+                                total_supply_grains.saturating_add(u.output.amount);
+                            let entry = addr_totals
+                                .entry((u.output.addr_version, u.output.addr_hash))
+                                .or_insert((0, 0));
+                            entry.0 = entry.0.saturating_add(u.output.amount);
+                            entry.1 += 1;
+                        }
+                        let unique_funded_addresses = addr_totals.len();
+                        let single_coin_addresses = addr_totals
+                            .values()
+                            .filter(|(bal, _)| *bal == BLOCK_REWARD)
+                            .count();
+                        let mut rich_vec: Vec<((u8, Hash32), u64, usize)> = addr_totals
+                            .into_iter()
+                            .map(|(k, (bal, cnt))| (k, bal, cnt))
+                            .collect();
+                        rich_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+                        let rich_list: Vec<RichListEntry> = rich_vec
+                            .into_iter()
+                            .take(20)
+                            .map(|((ver, hash), balance, utxo_count)| RichListEntry {
+                                address: format_address(ver, &hash),
+                                balance,
+                                utxo_count,
+                            })
+                            .collect();
+
+                        // Chronological (oldest -> newest) for charts; raw_recent is newest -> oldest
+                        let mut chrono_blocks: Vec<(u64, &Block)> =
+                            raw_recent.iter().map(|(h, b)| (*h, b)).collect();
+                        chrono_blocks.reverse();
+
+                        let mut dominance_counts: HashMap<String, usize> = HashMap::new();
+                        let mut full_series: Vec<BlockAnalyticsPoint> =
+                            Vec::with_capacity(chrono_blocks.len());
+                        let mut prev_ts: Option<u64> = None;
+                        for (h, b) in &chrono_blocks {
+                            let miner_address = b
+                                .transactions
+                                .first()
+                                .and_then(|tx| tx.outputs.first())
+                                .map(|o| format_address(o.addr_version, &o.addr_hash))
+                                .unwrap_or_else(|| "unknown".into());
+                            if *h > 0 {
+                                *dominance_counts.entry(miner_address.clone()).or_insert(0) += 1;
+                            }
+                            let interval_secs = prev_ts
+                                .map(|pts| b.header.timestamp.saturating_sub(pts))
+                                .unwrap_or(0);
+                            prev_ts = Some(b.header.timestamp);
+                            let expected_hashes = target_expected_hashes(b.header.target_bits);
+                            let target_secs = c.params.target_block_time_secs.max(1) as f64;
+                            let implied_hashrate = expected_hashes / target_secs;
+                            full_series.push(BlockAnalyticsPoint {
+                                height: *h,
+                                timestamp: b.header.timestamp,
+                                interval_secs,
+                                target_bits: b.header.target_bits,
+                                expected_hashes,
+                                implied_hashrate,
+                                tx_count: b.transactions.len(),
+                                bytes: b.to_bytes().len(),
+                                miner_address,
+                            });
+                        }
+
+                        let unique_recent_miners = dominance_counts.len();
+                        let dominance_window = chrono_blocks.iter().filter(|(h, _)| *h > 0).count();
+                        let mut dom_vec: Vec<MinerDominanceEntry> = dominance_counts
+                            .into_iter()
+                            .map(|(address, blocks_won)| MinerDominanceEntry {
+                                address,
+                                blocks_won,
+                            })
+                            .collect();
+                        dom_vec.sort_by(|a, b| {
+                            b.blocks_won
+                                .cmp(&a.blocks_won)
+                                .then_with(|| a.address.cmp(&b.address))
+                        });
+                        dom_vec.truncate(8);
+
+                        // Keep the most recent 60 blocks for cadence & hashrate charts
+                        let chart_start = full_series.len().saturating_sub(60);
+                        let block_series = full_series.split_off(chart_start);
+                        let interval_samples: Vec<u64> = block_series
+                            .iter()
+                            .skip(1)
+                            .map(|p| p.interval_secs)
+                            .collect();
+                        let target_secs = c.params.target_block_time_secs.max(1) as f64;
+                        let avg_block_interval_secs = if interval_samples.is_empty() {
+                            target_secs
+                        } else {
+                            interval_samples.iter().sum::<u64>() as f64
+                                / interval_samples.len() as f64
+                        };
+                        let current_implied_hashrate =
+                            target_expected_hashes(next_snap.target_bits) / target_secs;
+
+                        next_snap.analytics = ChainAnalytics {
+                            total_supply_grains,
+                            unique_funded_addresses,
+                            single_coin_addresses,
+                            rich_list,
+                            block_series,
+                            recent_dominance: dom_vec,
+                            dominance_window,
+                            unique_recent_miners,
+                            avg_block_interval_secs,
+                            current_implied_hashrate,
+                        };
                         last_tip = Some(tip);
                     }
 
