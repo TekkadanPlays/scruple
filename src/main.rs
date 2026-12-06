@@ -16,6 +16,7 @@ use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
     GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
+use scruple::pool::{run_pool_miner, validate_pool_url, PoolMineConfig};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
     call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner_with_payout, start_rpc,
@@ -184,7 +185,7 @@ enum Commands {
         #[arg(long)]
         passphrase: Option<String>,
         /// Explicit reward address (Bech32m xsl1.../txsl1.../dxsl1... or legacy xsl1:/xsl2:) (overrides --wallet)
-        #[arg(long)]
+        #[arg(long, alias = "address")]
         to: Option<String>,
         /// Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
         #[arg(long)]
@@ -192,6 +193,12 @@ enum Commands {
         /// Run a continuous local multi-threaded RandomX solo miner (get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
         #[arg(long, default_value_t = false)]
         continuous: bool,
+        /// Connect to a `scruple-pool-v1` mining pool WebSocket URL (`ws://...` or `wss://...`) instead of solo RPC mining
+        #[arg(long)]
+        pool: Option<String>,
+        /// Worker name reported to the mining pool when using `--pool`
+        #[arg(long, default_value = "default")]
+        worker: String,
         /// Number of CPU worker threads for RandomX mining
         #[arg(long, default_value_t = 1)]
         threads: usize,
@@ -2035,9 +2042,80 @@ fn run() -> Result<(), String> {
             to,
             blocks,
             continuous,
+            pool,
+            worker,
             threads,
             full_mem,
         } => {
+            if let Some(pool_url) = pool {
+                let pool_url = validate_pool_url(&pool_url)?;
+                let reward_address = if let Some(addr) = to {
+                    parse_recipient_checked(&addr, network)?;
+                    addr
+                } else {
+                    let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
+                    let wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
+                    let addr = if !path.exists() {
+                        let save_pass = new_wallet_passphrase(passphrase, false)?;
+                        let (w, mnemonic) = Wallet::create_new();
+                        let mnemonic = Zeroizing::new(mnemonic);
+                        let addr = w
+                            .keys
+                            .first()
+                            .map(|k| k.address.clone())
+                            .ok_or("empty wallet")?;
+                        w.save_with_passphrase(&path, pass_str(&save_pass))
+                            .map_err(|e| e.to_string())?;
+                        println!("Created new HD mining wallet in {}:", path.display());
+                        print_mnemonic_backup(&mnemonic);
+                        addr
+                    } else {
+                        let (w, _, _) = load_existing_wallet(&path, passphrase)?;
+                        w.keys
+                            .iter()
+                            .find(|k| !k.is_change())
+                            .or_else(|| w.keys.first())
+                            .map(|k| k.address.clone())
+                            .ok_or("wallet has no addresses")?
+                    };
+                    drop(wallet_lock);
+                    addr
+                };
+                println!("Pool mining -> {pool_url} (payout: {reward_address}, worker: {worker})");
+                signals::install_stop_handlers();
+                let stop = Arc::new(AtomicBool::new(false));
+                let bridge_done = Arc::new(AtomicBool::new(false));
+                let stop_bridge = {
+                    let stop_b = Arc::clone(&stop);
+                    let done_b = Arc::clone(&bridge_done);
+                    thread::spawn(move || {
+                        while !done_b.load(Ordering::Relaxed) {
+                            if signals::stop_requested() {
+                                stop_b.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    })
+                };
+                let cfg =
+                    PoolMineConfig::new(pool_url, reward_address, worker, threads.max(1), full_mem);
+                let res = run_pool_miner(&cfg, stop);
+                bridge_done.store(true, Ordering::SeqCst);
+                let _ = stop_bridge.join();
+                let stats = res?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total_hashes": stats.total_hashes,
+                        "accepted_shares": stats.accepted_shares,
+                        "rejected_shares": stats.rejected_shares,
+                        "blocks_found": stats.blocks_found,
+                    }))
+                    .unwrap()
+                );
+                return Ok(());
+            }
             let rpc = resolve_client_rpc_addr(rpc, network);
             struct ActiveMiningWallet {
                 path: PathBuf,
@@ -2840,6 +2918,31 @@ mod tests {
                 assert!(blocks.is_none());
                 assert_eq!(threads, 4);
                 assert!(full_mem);
+            }
+            _ => panic!("expected Mine"),
+        }
+
+        let cli_pool = Cli::try_parse_from([
+            "scruple",
+            "mine",
+            "--pool",
+            "wss://pool.example.com/ws",
+            "--worker",
+            "office-rig",
+            "--threads",
+            "8",
+        ])
+        .unwrap();
+        match cli_pool.command {
+            Commands::Mine {
+                pool,
+                worker,
+                threads,
+                ..
+            } => {
+                assert_eq!(pool.as_deref(), Some("wss://pool.example.com/ws"));
+                assert_eq!(worker, "office-rig");
+                assert_eq!(threads, 8);
             }
             _ => panic!("expected Mine"),
         }

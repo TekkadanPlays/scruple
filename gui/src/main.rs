@@ -39,7 +39,10 @@ use scruple::types::{OutPoint, Utxo};
 use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 
 use byoe::ByoeWizardState;
-use miner::{spawn_continuous_miner, spawn_single_block_miner, MinerControl};
+use miner::{
+    load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
+    spawn_single_block_miner, MinerControl, SavedPoolEntry,
+};
 use multisig::MultisigState;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
@@ -472,6 +475,7 @@ impl Dialog {
 pub(crate) struct ScrupleApp {
     // Embedded full node & snapshot worker
     pub(crate) ctx: Arc<NodeContext>,
+    pub(crate) data_dir: PathBuf,
     pub(crate) network: Network,
     pub(crate) rpc_addr: String,
     pub(crate) static_info: StaticChainInfo,
@@ -488,13 +492,21 @@ pub(crate) struct ScrupleApp {
     pub(crate) view: WalletViewState,
     pub(crate) last_reconciled_height: u64,
 
-    // Embedded RandomX solo miner
+    // Embedded RandomX solo & pool miner
     pub(crate) miner: Arc<MinerControl>,
     pub(crate) miner_handle: Option<JoinHandle<()>>,
     pub(crate) single_handle: Option<JoinHandle<()>>,
     pub(crate) max_threads: usize,
     pub(crate) miner_threads: usize,
     pub(crate) miner_full_mem: bool,
+    pub(crate) miner_pool_mode: bool,
+    pub(crate) saved_pools: Vec<SavedPoolEntry>,
+    pub(crate) selected_pool_idx: usize,
+    pub(crate) adding_pool: bool,
+    pub(crate) new_pool_name: String,
+    pub(crate) new_pool_url: String,
+    pub(crate) new_pool_worker: String,
+    pub(crate) new_pool_addr: String,
     pub(crate) hashrate_history: VecDeque<u64>,
     last_hashrate_sample: Instant,
 
@@ -513,6 +525,7 @@ impl ScrupleApp {
     #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: Arc<NodeContext>,
+        data_dir: PathBuf,
         wallets_dir: PathBuf,
         explicit_wallet_path: Option<PathBuf>,
         initial_wallet: Option<ActiveWallet>,
@@ -558,8 +571,11 @@ impl ScrupleApp {
             error: None,
         });
 
+        let saved_pools = load_saved_pools(&data_dir);
+
         Self {
             ctx,
+            data_dir,
             network,
             rpc_addr,
             static_info,
@@ -579,6 +595,14 @@ impl ScrupleApp {
             max_threads,
             miner_threads: default_threads,
             miner_full_mem: false,
+            miner_pool_mode: !saved_pools.is_empty(),
+            saved_pools,
+            selected_pool_idx: 0,
+            adding_pool: false,
+            new_pool_name: String::new(),
+            new_pool_url: String::new(),
+            new_pool_worker: "desktop".into(),
+            new_pool_addr: String::new(),
             hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
             last_hashrate_sample: Instant::now(),
             multisig: MultisigState::default(),
@@ -995,6 +1019,141 @@ impl ScrupleApp {
         self.set_ok(format!(
             "Mining 1 RandomX block ({threads} threads, {}; payout rotates on accept)…",
             if full_mem { "Full-Memory" } else { "Light" }
+        ));
+    }
+
+    pub(crate) fn add_saved_pool(&mut self) {
+        let name = self.new_pool_name.trim().to_string();
+        let url = match scruple::pool::validate_pool_url(&self.new_pool_url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.set_err(e);
+                return;
+            }
+        };
+        if name.is_empty() {
+            self.set_err("Pool label cannot be empty.");
+            return;
+        }
+        let custom_addr = self.new_pool_addr.trim().to_string();
+        if !custom_addr.is_empty() {
+            if let Err(e) = scruple::crypto::parse_address_for_network(&custom_addr, self.network) {
+                self.set_err(format!("Invalid payout address: {e}"));
+                return;
+            }
+        }
+        let worker = if self.new_pool_worker.trim().is_empty() {
+            "desktop".to_string()
+        } else {
+            self.new_pool_worker.trim().to_string()
+        };
+        self.saved_pools.push(SavedPoolEntry {
+            name: name.clone(),
+            url,
+            worker,
+            custom_address: custom_addr,
+        });
+        self.selected_pool_idx = self.saved_pools.len() - 1;
+        if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
+            self.set_err(e);
+            return;
+        }
+        self.adding_pool = false;
+        self.new_pool_name.clear();
+        self.new_pool_url.clear();
+        self.new_pool_addr.clear();
+        self.set_ok(format!("Saved pool profile `{name}`."));
+    }
+
+    pub(crate) fn remove_selected_pool(&mut self) {
+        if self.selected_pool_idx < self.saved_pools.len() {
+            let removed = self.saved_pools.remove(self.selected_pool_idx);
+            if self.selected_pool_idx >= self.saved_pools.len() && !self.saved_pools.is_empty() {
+                self.selected_pool_idx = self.saved_pools.len() - 1;
+            } else if self.saved_pools.is_empty() {
+                self.selected_pool_idx = 0;
+            }
+            if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
+                self.set_err(e);
+                return;
+            }
+            self.set_ok(format!("Removed pool profile `{}`.", removed.name));
+        }
+    }
+
+    pub(crate) fn start_pool_miner(&mut self) {
+        if self.miner.single_running.load(Ordering::SeqCst) {
+            self.set_err("A single-block mine is currently running.");
+            return;
+        }
+        let Some(entry) = self.saved_pools.get(self.selected_pool_idx).cloned() else {
+            self.set_err("Add or select a mining pool before starting Pool Mining.");
+            return;
+        };
+        let reward_address = if !entry.custom_address.trim().is_empty() {
+            entry.custom_address.trim().to_string()
+        } else {
+            let found_addr = {
+                let guard = self.active_wallet.lock().unwrap();
+                guard.as_ref().and_then(|aw| {
+                    aw.wallet
+                        .keys
+                        .iter()
+                        .find(|k| !k.is_change())
+                        .or_else(|| aw.wallet.keys.first())
+                        .map(|k| k.address.clone())
+                })
+            };
+            match found_addr {
+                Some(addr) => addr,
+                None => {
+                    self.set_err(
+                        "Open a wallet or set a custom payout address on the pool profile.",
+                    );
+                    return;
+                }
+            }
+        };
+        if reward_address.is_empty() {
+            self.set_err("No payout address available for pool mining.");
+            return;
+        }
+        if let Err(e) = scruple::crypto::parse_address_for_network(&reward_address, self.network) {
+            self.set_err(format!(
+                "Invalid payout address for {:?}: {e}",
+                self.network
+            ));
+            return;
+        }
+        if self.miner.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(h) = self.miner_handle.take() {
+            let _ = h.join();
+        }
+        let threads = self.miner_threads.clamp(1, self.max_threads);
+        let full_mem = self.miner_full_mem;
+        let worker = if entry.worker.trim().is_empty() {
+            "desktop".to_string()
+        } else {
+            entry.worker.trim().to_string()
+        };
+        self.miner_handle = Some(spawn_gui_pool_miner(
+            entry.url.clone(),
+            reward_address,
+            worker,
+            Arc::clone(&self.miner),
+            threads,
+            full_mem,
+        ));
+        let mode_label = if full_mem {
+            "Full-Memory 2 GB"
+        } else {
+            "Light 256 MB"
+        };
+        self.set_ok(format!(
+            "Pool miner started -> {} ({threads} threads, {mode_label}).",
+            entry.name
         ));
     }
 
@@ -1590,6 +1749,7 @@ fn run_gui() -> Result<(), String> {
     };
 
     let explicit_wallet_path = args.wallet;
+    let data_dir = args.data_dir;
     let network = args.network;
 
     eframe::run_native(
@@ -1600,6 +1760,7 @@ fn run_gui() -> Result<(), String> {
             theme::apply_theme(&cc.egui_ctx, ThemeMode::Dark);
             Ok(Box::new(ScrupleApp::new(
                 ctx,
+                data_dir,
                 wallets_dir,
                 explicit_wallet_path,
                 initial_wallet,
@@ -1791,6 +1952,7 @@ mod tests {
         let mut app = ScrupleApp::new(
             ctx,
             tmp_dir.clone(),
+            tmp_dir.clone(),
             Some(tmp_wallet.clone()),
             Some(active),
             None,
@@ -1883,6 +2045,7 @@ mod tests {
         };
         let mut app = ScrupleApp::new(
             ctx,
+            tmp_dir.clone(),
             tmp_dir.clone(),
             None,
             Some(active),

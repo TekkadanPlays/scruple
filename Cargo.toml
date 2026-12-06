@@ -26,8 +26,10 @@ rand = "0.8"
 rand_chacha = "0.3"
 randomx-rs = "1.6"
 redb = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqisign-rs = "0.6"
 thiserror = "2.0"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
 zeroize = { version = "1", features = ["derive"] }
