@@ -50,6 +50,7 @@ use multisig::MultisigState;
 use power::ActivityGuard;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
+use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerScope};
 use wallet_store::{ActiveWallet, WalletFileInfo};
 
 // ---------------------------------------------------------------- constants
@@ -488,6 +489,11 @@ pub(crate) struct ScrupleApp {
     pub(crate) snapshot: Arc<Mutex<UiSnapshot>>,
     pub(crate) wallet_dirty: Arc<AtomicBool>,
     pub(crate) visualizer_active: Arc<AtomicBool>,
+    pub(crate) visualizer_scope: VisualizerScope,
+    pub(crate) pool_hashrate_history: VecDeque<u64>,
+    pub(crate) pool_poller_state: Arc<Mutex<PoolPollerShared>>,
+    pub(crate) pool_poller_wake: Arc<AtomicBool>,
+    pool_poller_handle: Option<JoinHandle<()>>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
     /// Keeps macOS App Nap from throttling the embedded P2P/RPC node when backgrounded.
@@ -583,6 +589,20 @@ impl ScrupleApp {
         });
 
         let saved_pools = load_saved_pools(&data_dir);
+        let pool_poller_state = Arc::new(Mutex::new(PoolPollerShared::default()));
+        let pool_poller_wake = Arc::new(AtomicBool::new(false));
+        let pool_poller_handle = spawn_pool_visualizer_poller(
+            network,
+            Arc::clone(&pool_poller_state),
+            Arc::clone(&visualizer_active),
+            Arc::clone(&pool_poller_wake),
+            Arc::clone(&snapshot_stop),
+        );
+        let visualizer_scope = if saved_pools.is_empty() {
+            VisualizerScope::Machine
+        } else {
+            VisualizerScope::Both
+        };
 
         Self {
             ctx,
@@ -593,6 +613,11 @@ impl ScrupleApp {
             snapshot,
             wallet_dirty,
             visualizer_active,
+            visualizer_scope,
+            pool_hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
+            pool_poller_state,
+            pool_poller_wake,
+            pool_poller_handle: Some(pool_poller_handle),
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
             _node_activity_guard: ActivityGuard::begin_node(),
@@ -1432,6 +1457,70 @@ impl ScrupleApp {
         false
     }
 
+    pub(crate) fn sync_pool_visualizer_target(&self) -> u64 {
+        let ws_snap = if self.miner.pool_active.load(Ordering::Relaxed) {
+            self.miner.pool_snapshot()
+        } else {
+            None
+        };
+        let selected_pool = self.saved_pools.get(self.selected_pool_idx);
+        let target_url = ws_snap
+            .as_ref()
+            .map(|s| s.pool_url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| selected_pool.map(|p| p.url.clone()))
+            .filter(|u| !u.trim().is_empty());
+
+        let target_payout_addr = selected_pool
+            .map(|p| p.custom_address.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                if self.miner.pool_active.load(Ordering::Relaxed) {
+                    self.miner.active_payout().map(|a| a.address)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let guard = self.active_wallet.lock().unwrap();
+                guard.as_ref().and_then(|aw| {
+                    aw.wallet
+                        .keys
+                        .iter()
+                        .find(|k| !k.is_change())
+                        .or_else(|| aw.wallet.keys.first())
+                        .map(|k| k.address.clone())
+                })
+            });
+
+        let mut changed = false;
+        let rest_hps = {
+            let mut st = self.pool_poller_state.lock().unwrap();
+            if st.target_url != target_url || st.target_payout_addr != target_payout_addr {
+                if st.target_url != target_url {
+                    st.latest = None;
+                    st.last_error = None;
+                    st.last_updated_unix = 0;
+                }
+                st.target_url = target_url;
+                st.target_payout_addr = target_payout_addr;
+                changed = true;
+            }
+            st.latest
+                .as_ref()
+                .map(|r| r.pool_hashrate_hps)
+                .unwrap_or(0)
+        };
+        if changed {
+            self.pool_poller_wake.store(true, Ordering::Release);
+        }
+
+        ws_snap
+            .map(|s| s.pool_hps)
+            .filter(|&h| h > 0)
+            .unwrap_or(rest_hps)
+    }
+
     fn sample_miner_hashrate(&mut self) {
         let active = self.miner.running.load(Ordering::Relaxed)
             || self.miner.single_running.load(Ordering::Relaxed);
@@ -1447,6 +1536,13 @@ impl ScrupleApp {
             self.hashrate_history
                 .push_back(if active { hps } else { 0 });
         }
+        let pool_hps = self.sync_pool_visualizer_target();
+        if pool_hps > 0 || !self.pool_hashrate_history.is_empty() {
+            if self.pool_hashrate_history.len() >= HASHRATE_HISTORY_CAP {
+                self.pool_hashrate_history.pop_front();
+            }
+            self.pool_hashrate_history.push_back(pool_hps);
+        }
     }
 }
 
@@ -1455,6 +1551,10 @@ impl eframe::App for ScrupleApp {
         self.miner.running.store(false, Ordering::SeqCst);
         self.miner.single_cancel.store(true, Ordering::SeqCst);
         self.snapshot_stop.store(true, Ordering::SeqCst);
+        self.pool_poller_wake.store(true, Ordering::Release);
+        if let Some(h) = self.pool_poller_handle.take() {
+            let _ = h.join();
+        }
         if let Some(h) = self.snapshot_handle.take() {
             let _ = h.join();
         }

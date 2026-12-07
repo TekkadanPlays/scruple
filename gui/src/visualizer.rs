@@ -1,18 +1,22 @@
 //! Live mining & blockchain visualizer tab for `scruple-gui`:
-//! - Solo Miner Poisson Odds Radar & Live Hashrate Telemetry
-//! - Network Hashrate & LWMA Block Cadence charts (60-block window)
+//! - This Machine / Pool Aggregate / Both Poisson Odds Radar & Live Hashrate Telemetry
+//! - Network Difficulty & 60-Block LWMA Retarget Chart + Implied Hashrate & Block Cadence
+//! - Pool Workers, Pending/Paid Account Balances, RandomX Epoch Countdown
 //! - On-Chain Rich List, Supply Concentration bar & 100-Block Miner Dominance
 //! - Live Block Pulse, Peer Activity & Coinbase Maturity countdowns
 
-use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Pos2, Rect,
     RichText, Sense, Stroke, Ui, Vec2,
 };
 
-use scruple::params::{NetworkParams, TICKER};
+use scruple::params::{NetworkParams, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH, TICKER};
+use scruple::pool::{fetch_pool_rest_overview, PoolRestOverview, PoolStatusSnapshot, PoolWorkerSummary};
 use scruple::rpc::SpendableUtxo;
 
 use crate::snapshot::{
@@ -21,9 +25,257 @@ use crate::snapshot::{
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
     card, card_eyebrow, hairline, inset_well, metric_tile_grid, pill_badge, progress_bar,
-    sparkline_chart, status_dot, status_pill, MetricTile,
+    segmented_control, small_pill_button, sparkline_chart, status_dot, status_pill, MetricTile,
 };
 use crate::{fmt_xsl, short, ScrupleApp};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisualizerScope {
+    Machine,
+    Pool,
+    Both,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PoolPollerShared {
+    pub target_url: Option<String>,
+    pub target_payout_addr: Option<String>,
+    pub latest: Option<PoolRestOverview>,
+    pub last_error: Option<String>,
+    pub last_updated_unix: u64,
+}
+
+pub(crate) fn spawn_pool_visualizer_poller(
+    network: scruple::params::Network,
+    shared: Arc<Mutex<PoolPollerShared>>,
+    visualizer_active: Arc<AtomicBool>,
+    wake: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last_poll: Option<Instant> = None;
+        while !stop.load(Ordering::Relaxed) {
+            let active = visualizer_active.load(Ordering::Acquire);
+            let forced = wake.swap(false, Ordering::AcqRel);
+            let due = active
+                && (forced
+                    || last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(6)));
+
+            if due {
+                let (url_opt, addr_opt) = {
+                    let g = shared.lock().unwrap();
+                    (g.target_url.clone(), g.target_payout_addr.clone())
+                };
+                if let Some(url) = url_opt {
+                    let res = fetch_pool_rest_overview(&url, addr_opt.as_deref(), network);
+                    let mut g = shared.lock().unwrap();
+                    // Only commit results if user hasn't switched pools mid-request.
+                    if g.target_url.as_deref() == Some(url.as_str()) {
+                        match res {
+                            Ok(overview) => {
+                                g.latest = Some(overview);
+                                g.last_error = None;
+                                g.last_updated_unix = now_unix_secs();
+                            }
+                            Err(e) => {
+                                g.last_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                last_poll = Some(Instant::now());
+            }
+
+            thread::sleep(Duration::from_millis(250));
+        }
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MergedPoolTelemetry {
+    pub pool_name: String,
+    pub configured: bool,
+    pub connected_ws: bool,
+    pub rest_ok: bool,
+    pub fee_bps: u16,
+    pub min_payout_grains: u64,
+    pub pool_hps: u64,
+    pub active_workers: usize,
+    pub unique_miners: usize,
+    pub round_shares: u64,
+    pub blocks_found: usize,
+    pub blocks_confirmed: usize,
+    pub total_paid_grains: u64,
+    pub pending_grains: u64,
+    pub paid_grains: u64,
+    pub accepted_shares: u64,
+    pub rejected_shares: u64,
+    pub best_difficulty: u64,
+    pub worker_list: Vec<PoolWorkerSummary>,
+    pub last_error: Option<String>,
+}
+
+pub(crate) fn merge_pool_telemetry(
+    ws: Option<&PoolStatusSnapshot>,
+    rest: Option<&PoolRestOverview>,
+    fallback_name: Option<&str>,
+    fallback_url: Option<&str>,
+    rest_err: Option<&str>,
+) -> MergedPoolTelemetry {
+    let pool_url = ws
+        .map(|s| s.pool_url.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_url.map(str::to_owned))
+        .unwrap_or_default();
+    let configured = !pool_url.trim().is_empty();
+    let pool_name = ws
+        .map(|s| s.pool_name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| rest.map(|r| r.pool_name.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| fallback_name.map(str::to_owned))
+        .unwrap_or_else(|| "Mining Pool".into());
+
+    let acct = rest.and_then(|r| r.miner_account.as_ref());
+    let pending_grains = ws
+        .map(|s| s.pending_grains)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.pending_grains))
+        .unwrap_or(0);
+    let paid_grains = ws
+        .map(|s| s.paid_grains)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.paid_grains))
+        .unwrap_or(0);
+    let accepted_shares = ws
+        .map(|s| s.accepted_shares)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.accepted_shares))
+        .unwrap_or(0);
+    let rejected_shares = ws
+        .map(|s| s.rejected_shares)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.rejected_shares))
+        .unwrap_or(0);
+    let best_difficulty = ws
+        .map(|s| s.best_difficulty)
+        .unwrap_or(0)
+        .max(acct.map(|a| a.best_difficulty).unwrap_or(0));
+    let pool_hps = ws
+        .map(|s| s.pool_hps)
+        .filter(|&v| v > 0)
+        .or_else(|| rest.map(|r| r.pool_hashrate_hps))
+        .unwrap_or(0);
+    let active_workers = rest
+        .map(|r| r.active_workers)
+        .filter(|&v| v > 0)
+        .or_else(|| ws.map(|s| s.pool_workers))
+        .unwrap_or(0);
+    let fee_bps = ws
+        .map(|s| s.fee_bps)
+        .filter(|&v| v > 0)
+        .or_else(|| rest.map(|r| r.fee_bps))
+        .unwrap_or(0);
+    let blocks_found = rest
+        .map(|r| r.blocks_found)
+        .unwrap_or_else(|| ws.map(|s| s.blocks_found as usize).unwrap_or(0));
+
+    MergedPoolTelemetry {
+        pool_name,
+        configured,
+        connected_ws: ws.is_some_and(|s| s.connected),
+        rest_ok: rest.is_some(),
+        fee_bps,
+        min_payout_grains: rest.map(|r| r.min_payout_grains).unwrap_or(0),
+        pool_hps,
+        active_workers,
+        unique_miners: rest.map(|r| r.unique_miners_connected).unwrap_or(0),
+        round_shares: rest.map(|r| r.round_shares).unwrap_or(0),
+        blocks_found,
+        blocks_confirmed: rest.map(|r| r.blocks_confirmed).unwrap_or(0),
+        total_paid_grains: rest.map(|r| r.total_paid_grains).unwrap_or(0),
+        pending_grains,
+        paid_grains,
+        accepted_shares,
+        rejected_shares,
+        best_difficulty,
+        worker_list: rest.map(|r| r.active_worker_list.clone()).unwrap_or_default(),
+        last_error: rest_err
+            .map(str::to_owned)
+            .or_else(|| ws.and_then(|s| s.last_error.clone())),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RandomXEpochInfo {
+    pub epoch_index: u64,
+    pub blocks_into_epoch: u64,
+    pub blocks_until_rotation: u64,
+    pub epoch_span: u64,
+    pub fraction: f32,
+}
+
+pub(crate) fn compute_randomx_epoch_info(height: u64) -> RandomXEpochInfo {
+    let first_rot = RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+    if height < first_rot {
+        RandomXEpochInfo {
+            epoch_index: 0,
+            blocks_into_epoch: height,
+            blocks_until_rotation: first_rot - height,
+            epoch_span: first_rot,
+            fraction: (height as f32 / first_rot as f32).clamp(0.0, 1.0),
+        }
+    } else {
+        let epoch_index = (height - RANDOMX_EPOCH_LAG) / RANDOMX_EPOCH_LENGTH;
+        let epoch_start = epoch_index * RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+        let next_rot = (epoch_index + 1) * RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+        let into = height.saturating_sub(epoch_start);
+        let until = next_rot.saturating_sub(height);
+        RandomXEpochInfo {
+            epoch_index,
+            blocks_into_epoch: into,
+            blocks_until_rotation: until,
+            epoch_span: RANDOMX_EPOCH_LENGTH,
+            fraction: (into as f32 / RANDOMX_EPOCH_LENGTH as f32).clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NetworkDifficultySummary {
+    pub next_bits: u32,
+    pub next_expected_hashes: f64,
+    pub tip_expected_hashes: f64,
+    pub genesis_expected_hashes: f64,
+    pub genesis_multiple: f64,
+    pub step_delta_pct: f64,
+}
+
+pub(crate) fn compute_network_difficulty_summary(
+    network: scruple::params::Network,
+    next_target_bits: u32,
+    series: &[BlockAnalyticsPoint],
+) -> NetworkDifficultySummary {
+    let genesis_bits = NetworkParams::for_network(network).initial_target_bits;
+    let genesis_expected_hashes = target_expected_hashes(genesis_bits).max(1.0);
+    let next_expected_hashes = target_expected_hashes(next_target_bits).max(1.0);
+    let tip_expected_hashes = series
+        .last()
+        .map(|b| b.expected_hashes.max(1.0))
+        .unwrap_or(next_expected_hashes);
+    let step_delta_pct = if tip_expected_hashes > 0.0 {
+        ((next_expected_hashes - tip_expected_hashes) / tip_expected_hashes) * 100.0
+    } else {
+        0.0
+    };
+    NetworkDifficultySummary {
+        next_bits: next_target_bits,
+        next_expected_hashes,
+        tip_expected_hashes,
+        genesis_expected_hashes,
+        genesis_multiple: next_expected_hashes / genesis_expected_hashes,
+        step_delta_pct,
+    }
+}
 
 fn fmt_compact_num(n: f64) -> String {
     if n >= 1_000_000_000.0 {
@@ -185,17 +437,43 @@ impl ScrupleApp {
     pub(crate) fn tab_visualizer(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         let is_mining = self.miner.running.load(Ordering::Relaxed)
             || self.miner.single_running.load(Ordering::Relaxed);
+        let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
         let hps = self.miner.hashrate.load(Ordering::Relaxed);
         let total_hashes = self.miner.total_hashes.load(Ordering::Relaxed);
+        let local_best_diff = self.miner.best_difficulty.load(Ordering::Relaxed);
 
-        let expected_hashes = target_expected_hashes(snap.target_bits).max(1.0);
+        let ws_snap = if pool_active {
+            self.miner.pool_snapshot()
+        } else {
+            None
+        };
+        let (rest_latest, rest_err) = {
+            let g = self.pool_poller_state.lock().unwrap();
+            (g.latest.clone(), g.last_error.clone())
+        };
+        let selected_pool = self.saved_pools.get(self.selected_pool_idx);
+        let merged_pool = merge_pool_telemetry(
+            ws_snap.as_ref(),
+            rest_latest.as_ref(),
+            selected_pool.map(|s| s.name.as_str()),
+            selected_pool.map(|s| s.url.as_str()),
+            rest_err.as_deref(),
+        );
+
+        let diff_summary =
+            compute_network_difficulty_summary(self.network, snap.target_bits, &snap.analytics.block_series);
+        let expected_hashes = diff_summary.next_expected_hashes;
         let net_hps = snap.analytics.current_implied_hashrate;
-        let expected_secs = if hps > 0 {
+        let solo_eta_secs = if hps > 0 {
             Some(expected_hashes / (hps as f64))
         } else {
             None
         };
-        let avg_cadence = snap.analytics.avg_block_interval_secs.round() as u64;
+        let pool_eta_secs = if merged_pool.pool_hps > 0 {
+            Some(expected_hashes / (merged_pool.pool_hps as f64))
+        } else {
+            None
+        };
 
         egui::ScrollArea::vertical()
             .id_salt("visualizer_scroll")
@@ -206,54 +484,269 @@ impl ScrupleApp {
                 let avail_w = (ui.available_width() - 6.0).max(320.0);
                 ui.set_max_width(avail_w);
 
+                // -------------------------------------------------------- SCOPE & POOL BAR
+                card(ui, p, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        ui.label(
+                            RichText::new("Telemetry Source")
+                                .font(FontId::new(12.5, font_semibold()))
+                                .color(p.text_secondary),
+                        );
+                        segmented_control(
+                            ui,
+                            p,
+                            &mut self.visualizer_scope,
+                            &[
+                                (VisualizerScope::Machine, "This Machine"),
+                                (VisualizerScope::Pool, "Pool Aggregate"),
+                                (VisualizerScope::Both, "Both"),
+                            ],
+                        );
+
+                        if self.visualizer_scope != VisualizerScope::Machine
+                            && self.saved_pools.len() > 1
+                        {
+                            for idx in 0..self.saved_pools.len() {
+                                let label = self.saved_pools[idx].name.clone();
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    &label,
+                                    None,
+                                    (idx == self.selected_pool_idx).then_some(p.accent),
+                                )
+                                .clicked()
+                                    && self.selected_pool_idx != idx
+                                {
+                                    self.selected_pool_idx = idx;
+                                    self.pool_hashrate_history.clear();
+                                    self.sync_pool_visualizer_target();
+                                }
+                            }
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.visualizer_scope != VisualizerScope::Machine
+                                && merged_pool.configured
+                            {
+                                if small_pill_button(ui, p, "Refresh", None, None).clicked() {
+                                    self.pool_poller_wake.store(true, Ordering::Release);
+                                }
+                            }
+                            if self.visualizer_scope != VisualizerScope::Machine {
+                                let (pool_badge, pool_col, pulse) = if merged_pool.connected_ws {
+                                    (
+                                        format!(
+                                            "{} · WS + REST · {}w",
+                                            merged_pool.pool_name, merged_pool.active_workers
+                                        ),
+                                        p.success,
+                                        true,
+                                    )
+                                } else if merged_pool.rest_ok {
+                                    (
+                                        format!(
+                                            "{} · {}w · {:.2}% fee",
+                                            merged_pool.pool_name,
+                                            merged_pool.active_workers,
+                                            merged_pool.fee_bps as f64 / 100.0
+                                        ),
+                                        p.info,
+                                        false,
+                                    )
+                                } else if merged_pool.configured {
+                                    (
+                                        format!("{} · Polling…", merged_pool.pool_name),
+                                        p.warning,
+                                        false,
+                                    )
+                                } else {
+                                    ("No pool configured".to_string(), p.text_muted, false)
+                                };
+                                status_pill(ui, p, &pool_badge, pool_col, pulse);
+                            }
+                        });
+                    });
+                });
+
                 // -------------------------------------------------------- TOP KPI STRIP
-                let miner_val = if is_mining {
-                    fmt_hashrate(hps as f64)
+                let diff_val = fmt_compact_num(expected_hashes);
+                let delta_sign = if diff_summary.step_delta_pct >= 0.0 {
+                    "+"
                 } else {
-                    "Idle".to_string()
+                    ""
                 };
-                let miner_sub = format!(
+                let diff_sub = format!(
+                    "0x{:08x} · {:.2}× gen · {delta_sign}{:.1}%",
+                    diff_summary.next_bits,
+                    diff_summary.genesis_multiple,
+                    diff_summary.step_delta_pct,
+                );
+                let net_val = fmt_hashrate(net_hps);
+                let target_block_time =
+                    NetworkParams::for_network(self.network).target_block_time_secs;
+                let net_sub = format!(
+                    "Avg cadence {} / {} target",
+                    fmt_duration_short(snap.analytics.avg_block_interval_secs.round() as u64),
+                    fmt_target_compact(target_block_time),
+                );
+
+                let local_mode_tag = format!(
                     "{} · {}t",
                     if self.miner_full_mem {
                         "Full-Mem"
                     } else {
                         "Light"
                     },
-                    self.miner_threads,
+                    self.miner_threads
                 );
-                let net_val = fmt_hashrate(net_hps);
-                let net_sub = format!("~{} hashes / block", fmt_compact_num(expected_hashes));
-                let eta_val = expected_secs
-                    .map(|s| fmt_duration_short(s as u64))
-                    .unwrap_or_else(|| "—".into());
-                let share_pct = if net_hps > 0.0 && hps > 0 {
-                    format!("{:.2}% of network", (hps as f64 / net_hps) * 100.0)
-                } else {
-                    "Start miner on Overview".into()
-                };
-                let target_block_time =
-                    NetworkParams::for_network(self.network).target_block_time_secs;
-                let cad_val = fmt_duration_short(avg_cadence);
-                let cad_sub = format!(
-                    "Target {} · {} blocks",
-                    fmt_duration_short(target_block_time),
-                    snap.analytics.block_series.len()
-                );
-                let cad_col = if avg_cadence <= target_block_time + 30 {
-                    p.success
-                } else {
-                    p.warning
-                };
+
+                let (hr_title, hr_val, hr_sub, hr_accent, eta_title, eta_val, eta_sub, eta_accent) =
+                    match self.visualizer_scope {
+                        VisualizerScope::Machine => {
+                            let val = if is_mining {
+                                fmt_hashrate(hps as f64)
+                            } else {
+                                "Idle".into()
+                            };
+                            let eta = solo_eta_secs
+                                .map(|s| fmt_duration_short(s as u64))
+                                .unwrap_or_else(|| "—".into());
+                            let share = if net_hps > 0.0 && hps > 0 {
+                                format!("{:.2}% of network", (hps as f64 / net_hps) * 100.0)
+                            } else {
+                                "Start miner on Overview".into()
+                            };
+                            (
+                                "Your Hashrate",
+                                val,
+                                local_mode_tag,
+                                if is_mining { p.success } else { p.text_muted },
+                                "Solo Block ETA",
+                                eta,
+                                share,
+                                p.info,
+                            )
+                        }
+                        VisualizerScope::Pool => {
+                            let val = if merged_pool.pool_hps > 0 {
+                                fmt_hashrate(merged_pool.pool_hps as f64)
+                            } else if merged_pool.configured {
+                                "0 H/s".into()
+                            } else {
+                                "No Pool".into()
+                            };
+                            let sub = if merged_pool.configured {
+                                format!(
+                                    "{} worker(s) · {} miner(s)",
+                                    merged_pool.active_workers, merged_pool.unique_miners
+                                )
+                            } else {
+                                "Add pool on Overview".into()
+                            };
+                            let eta = pool_eta_secs
+                                .map(|s| fmt_duration_short(s as u64))
+                                .unwrap_or_else(|| "—".into());
+                            let share = if net_hps > 0.0 && merged_pool.pool_hps > 0 {
+                                format!(
+                                    "{:.2}% of net · {} blk",
+                                    (merged_pool.pool_hps as f64 / net_hps) * 100.0,
+                                    merged_pool.blocks_found
+                                )
+                            } else {
+                                format!("{} blocks won", merged_pool.blocks_found)
+                            };
+                            (
+                                "Pool Hashrate",
+                                val,
+                                sub,
+                                if merged_pool.pool_hps > 0 {
+                                    p.success
+                                } else {
+                                    p.text_muted
+                                },
+                                "Pool Block ETA",
+                                eta,
+                                share,
+                                p.info,
+                            )
+                        }
+                        VisualizerScope::Both => {
+                            let val = if is_mining && merged_pool.pool_hps > 0 {
+                                format!(
+                                    "{} / {}",
+                                    fmt_hashrate(hps as f64),
+                                    fmt_hashrate(merged_pool.pool_hps as f64)
+                                )
+                            } else if is_mining {
+                                fmt_hashrate(hps as f64)
+                            } else if merged_pool.pool_hps > 0 {
+                                format!("Pool {}", fmt_hashrate(merged_pool.pool_hps as f64))
+                            } else {
+                                "Idle".into()
+                            };
+                            let sub = if is_mining && merged_pool.pool_hps > 0 {
+                                let pct = ((hps as f64 / merged_pool.pool_hps as f64) * 100.0)
+                                    .min(100.0);
+                                format!("{local_mode_tag} · {pct:.1}% of pool")
+                            } else if merged_pool.configured {
+                                format!(
+                                    "{local_mode_tag} · Pool {}w",
+                                    merged_pool.active_workers
+                                )
+                            } else {
+                                local_mode_tag
+                            };
+                            let eta = match (solo_eta_secs, pool_eta_secs) {
+                                (Some(s), Some(pl)) => {
+                                    format!(
+                                        "{} / {}",
+                                        fmt_duration_short(s as u64),
+                                        fmt_duration_short(pl as u64)
+                                    )
+                                }
+                                (Some(s), None) => format!("Solo {}", fmt_duration_short(s as u64)),
+                                (None, Some(pl)) => format!("Pool {}", fmt_duration_short(pl as u64)),
+                                (None, None) => "—".into(),
+                            };
+                            let share = if net_hps > 0.0 && merged_pool.pool_hps > 0 {
+                                format!(
+                                    "Pool {:.2}% · Pending {} {TICKER}",
+                                    (merged_pool.pool_hps as f64 / net_hps) * 100.0,
+                                    fmt_xsl(merged_pool.pending_grains)
+                                )
+                            } else if net_hps > 0.0 && hps > 0 {
+                                format!("Machine {:.2}% of network", (hps as f64 / net_hps) * 100.0)
+                            } else {
+                                "Solo / Pool comparison".into()
+                            };
+                            (
+                                "Machine / Pool H/s",
+                                val,
+                                sub,
+                                if is_mining || merged_pool.pool_hps > 0 {
+                                    p.success
+                                } else {
+                                    p.text_muted
+                                },
+                                "Solo / Pool ETA",
+                                eta,
+                                share,
+                                p.info,
+                            )
+                        }
+                    };
 
                 metric_tile_grid(
                     ui,
                     p,
                     &[
                         MetricTile {
-                            title: "Your Hashrate",
-                            value: &miner_val,
-                            subtitle: Some(&miner_sub),
-                            accent: if is_mining { p.success } else { p.text_muted },
+                            title: hr_title,
+                            value: &hr_val,
+                            subtitle: Some(&hr_sub),
+                            accent: hr_accent,
                         },
                         MetricTile {
                             title: "Network Hashrate",
@@ -262,16 +755,20 @@ impl ScrupleApp {
                             accent: p.accent,
                         },
                         MetricTile {
-                            title: "Expected Time / Block",
-                            value: &eta_val,
-                            subtitle: Some(&share_pct),
-                            accent: p.info,
+                            title: "Network Difficulty",
+                            value: &diff_val,
+                            subtitle: Some(&diff_sub),
+                            accent: if diff_summary.step_delta_pct >= 0.0 {
+                                p.warning
+                            } else {
+                                p.success
+                            },
                         },
                         MetricTile {
-                            title: "Avg Block Cadence",
-                            value: &cad_val,
-                            subtitle: Some(&cad_sub),
-                            accent: cad_col,
+                            title: eta_title,
+                            value: &eta_val,
+                            subtitle: Some(&eta_sub),
+                            accent: eta_accent,
                         },
                     ],
                     175.0,
@@ -280,8 +777,33 @@ impl ScrupleApp {
                 // -------------------------------------------------------- #5 BLOCK PULSE & MATURITY
                 self.render_block_pulse_card(ui, snap, p);
 
-                // -------------------------------------------------------- #2 SOLO MINER ODDS RADAR
-                self.render_odds_radar_card(ui, p, is_mining, hps, total_hashes, expected_hashes);
+                // -------------------------------------------------------- #2 POISSON ODDS RADAR + SPARKLINES
+                self.render_odds_radar_card(
+                    ui,
+                    p,
+                    self.visualizer_scope,
+                    is_mining,
+                    hps,
+                    total_hashes,
+                    local_best_diff,
+                    expected_hashes,
+                    &merged_pool,
+                );
+
+                // -------------------------------------------------------- POOL WORKERS & ACCOUNT CARD
+                if self.visualizer_scope != VisualizerScope::Machine {
+                    self.render_pool_breakdown_card(ui, p, hps, &merged_pool);
+                }
+
+                // -------------------------------------------------------- #3 DEDICATED NETWORK DIFFICULTY LWMA CHART
+                self.render_network_difficulty_card(
+                    ui,
+                    snap.height,
+                    snap.target_bits,
+                    &diff_summary,
+                    &snap.analytics.block_series,
+                    p,
+                );
 
                 // -------------------------------------------------------- #3 HASHRATE & CADENCE CHARTS
                 if avail_w >= 820.0 {
@@ -400,6 +922,28 @@ impl ScrupleApp {
                 });
             }
 
+            let epoch = compute_randomx_epoch_info(snap.height);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "RandomX Epoch #{} ({}/{} blocks)",
+                        epoch.epoch_index, epoch.blocks_into_epoch, epoch.epoch_span
+                    ))
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(p.text_secondary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Seed rotates in {} blk", epoch.blocks_until_rotation))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            progress_bar(ui, p, epoch.fraction, p.info, 5.0);
+
             if !immature_coins.is_empty() {
                 ui.add_space(8.0);
                 ui.label(
@@ -453,17 +997,20 @@ impl ScrupleApp {
         });
     }
 
-    // ---------------------------------------------------------------- #2 Solo Miner Odds Radar
+    // ---------------------------------------------------------------- #2 Odds Radar (Machine / Pool / Both)
 
     #[allow(clippy::too_many_arguments)]
     fn render_odds_radar_card(
         &self,
         ui: &mut Ui,
         p: &Palette,
+        scope: VisualizerScope,
         is_mining: bool,
         hps: u64,
         total_hashes: u64,
+        local_best_diff: u64,
         expected_hashes: f64,
+        pool: &MergedPoolTelemetry,
     ) {
         let session_prob = if total_hashes > 0 {
             (1.0 - (-(total_hashes as f64) / expected_hashes).exp()).clamp(0.0, 1.0)
@@ -471,86 +1018,173 @@ impl ScrupleApp {
             0.0
         };
         let session_pct = session_prob * 100.0;
+        let pool_hps = pool.pool_hps;
+        let card_title = match scope {
+            VisualizerScope::Machine => "Solo Machine Poisson Odds Radar",
+            VisualizerScope::Pool => "Pool Aggregate Poisson Odds Radar",
+            VisualizerScope::Both => "Machine vs Pool Poisson Odds Radar",
+        };
+        let best_roll = local_best_diff.max(pool.best_difficulty);
 
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "Solo Miner Poisson Odds Radar");
+            ui.horizontal_wrapped(|ui| {
+                card_eyebrow(ui, p, card_title);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    pill_badge(
-                        ui,
-                        p,
-                        if self.miner_full_mem {
-                            "Full-Mem 2 GB"
-                        } else {
-                            "Light 256 MB"
-                        },
-                        if is_mining { p.success } else { p.text_muted },
-                    );
-                    pill_badge(
-                        ui,
-                        p,
-                        &format!("Session: {} hashes", fmt_compact_num(total_hashes as f64)),
-                        p.info,
-                    );
+                    if scope != VisualizerScope::Pool {
+                        pill_badge(
+                            ui,
+                            p,
+                            if self.miner_full_mem {
+                                "Full-Mem 2 GB"
+                            } else {
+                                "Light 256 MB"
+                            },
+                            if is_mining { p.success } else { p.text_muted },
+                        );
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!("Session: {} hashes", fmt_compact_num(total_hashes as f64)),
+                            p.info,
+                        );
+                    }
+                    if best_roll > 0 {
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!("Best Roll 1-in-{}", fmt_compact_num(best_roll as f64)),
+                            p.accent,
+                        );
+                    }
+                    if scope != VisualizerScope::Machine && pool.blocks_found > 0 {
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!("{} pool blocks won", pool.blocks_found),
+                            p.success,
+                        );
+                    }
                 });
             });
 
             ui.add_space(10.0);
 
-            // Cumulative Session Odds Meter
+            // Top summary meter adapts cleanly between solo session odds and pool aggregate output.
             inset_well(ui, p, |ui| {
+                if scope == VisualizerScope::Pool {
+                    let expected_daily_blocks = (pool_hps as f64 * 86_400.0) / expected_hashes;
+                    let est_share_xsl = if pool_hps > 0 && hps > 0 {
+                        0.99 * ((hps as f64 / pool_hps as f64).min(1.0))
+                    } else {
+                        0.0
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} Aggregate:", pool.pool_name))
+                                .font(FontId::new(12.5, font_semibold()))
+                                .color(p.text_secondary),
+                        );
+                        let summary_txt = if pool_hps > 0 {
+                            format!(
+                                "{} · ~{:.2} blocks / 24h · {} active worker(s)",
+                                fmt_hashrate(pool_hps as f64),
+                                expected_daily_blocks,
+                                pool.active_workers
+                            )
+                        } else if pool.configured {
+                            "Waiting for active pool hashpower telemetry…".into()
+                        } else {
+                            "Add a scruple-pool-v1 endpoint on Overview -> Pool Mining".into()
+                        };
+                        ui.label(
+                            RichText::new(summary_txt)
+                                .font(FontId::new(12.5, font_bold()))
+                                .color(if pool_hps > 0 { p.success } else { p.text_muted }),
+                        );
+                        if est_share_xsl > 0.0 {
+                            ui.label(
+                                RichText::new(format!("· Est. {est_share_xsl:.4} {TICKER}/blk"))
+                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                    .color(p.accent),
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let day_prob = if pool_hps > 0 {
+                        (1.0 - (-expected_daily_blocks).exp()).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    progress_bar(ui, p, day_prob as f32, p.success, 10.0);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Cumulative Session Block Odds:")
+                                .font(FontId::new(12.5, font_semibold()))
+                                .color(p.text_secondary),
+                        );
+                        let session_txt = if total_hashes > 0 {
+                            format!(
+                                "{:.2}% across {} hashes ({:.1}% of 1 expected block)",
+                                session_pct,
+                                fmt_compact_num(total_hashes as f64),
+                                (total_hashes as f64 / expected_hashes) * 100.0
+                            )
+                        } else {
+                            "No local hashes yet — start mining on Overview".into()
+                        };
+                        ui.label(
+                            RichText::new(session_txt)
+                                .font(FontId::new(12.5, font_bold()))
+                                .color(if session_pct >= 50.0 {
+                                    p.success
+                                } else if total_hashes > 0 {
+                                    p.accent
+                                } else {
+                                    p.text_muted
+                                }),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    progress_bar(
+                        ui,
+                        p,
+                        session_prob as f32,
+                        if session_pct >= 50.0 {
+                            p.success
+                        } else {
+                            p.accent
+                        },
+                        10.0,
+                    );
+                }
+            });
+
+            ui.add_space(10.0);
+
+            let render_odds = |ui: &mut Ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Cumulative Session Block Odds:")
-                            .font(FontId::new(12.5, font_semibold()))
+                        RichText::new("Chance of Finding >= 1 Block")
+                            .font(FontId::new(12.0, font_semibold()))
                             .color(p.text_secondary),
                     );
-                    let session_txt = if total_hashes > 0 {
-                        format!(
-                            "{:.2}% across {} hashes ({:.1}% of 1 expected block)",
-                            session_pct,
-                            fmt_compact_num(total_hashes as f64),
-                            (total_hashes as f64 / expected_hashes) * 100.0
-                        )
-                    } else {
-                        "No hashes yet — start mining on Overview".into()
-                    };
-                    ui.label(
-                        RichText::new(session_txt)
-                            .font(FontId::new(12.5, font_bold()))
-                            .color(if session_pct >= 50.0 {
-                                p.success
-                            } else if total_hashes > 0 {
-                                p.accent
-                            } else {
-                                p.text_muted
-                            }),
-                    );
+                    if scope == VisualizerScope::Both {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Pool")
+                                    .font(FontId::new(10.5, font_semibold()))
+                                    .color(p.success),
+                            );
+                            ui.label(
+                                RichText::new("Solo /")
+                                    .font(FontId::new(10.5, font_semibold()))
+                                    .color(p.info),
+                            );
+                        });
+                    }
                 });
-                ui.add_space(6.0);
-                progress_bar(
-                    ui,
-                    p,
-                    session_prob as f32,
-                    if session_pct >= 50.0 {
-                        p.success
-                    } else {
-                        p.accent
-                    },
-                    10.0,
-                );
-            });
-
-            ui.add_space(10.0);
-
-            // Poisson Win Probabilities + Live H/s Sparkline (responsive 2-col or stacked)
-            let render_odds = |ui: &mut Ui| {
-                ui.label(
-                    RichText::new("Chance of Finding >= 1 Block")
-                        .font(FontId::new(12.0, font_semibold()))
-                        .color(p.text_secondary),
-                );
                 ui.add_space(6.0);
 
                 let windows = [
@@ -560,80 +1194,159 @@ impl ScrupleApp {
                     ("7 Days", 604_800.0_f64),
                 ];
                 for (label, secs) in windows {
-                    let prob = if hps > 0 {
-                        let lambda = (hps as f64 * secs) / expected_hashes;
-                        (1.0 - (-lambda).exp()).clamp(0.0, 1.0)
+                    let solo_p = if hps > 0 {
+                        (1.0 - (-(hps as f64 * secs) / expected_hashes).exp()).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    let bar_col = if prob >= 0.75 {
-                        p.success
-                    } else if prob >= 0.30 {
-                        p.accent
+                    let pool_p = if pool_hps > 0 {
+                        (1.0 - (-(pool_hps as f64 * secs) / expected_hashes).exp()).clamp(0.0, 1.0)
                     } else {
-                        p.info
+                        0.0
                     };
-                    ui.horizontal(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(62.0, 16.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .font(FontId::new(11.5, FontFamily::Proportional))
-                                        .color(p.text_secondary),
+
+                    match scope {
+                        VisualizerScope::Machine | VisualizerScope::Pool => {
+                            let prob = if scope == VisualizerScope::Pool {
+                                pool_p
+                            } else {
+                                solo_p
+                            };
+                            let bar_col = if prob >= 0.75 {
+                                p.success
+                            } else if prob >= 0.30 {
+                                p.accent
+                            } else {
+                                p.info
+                            };
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(62.0, 16.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(label)
+                                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                                .color(p.text_secondary),
+                                        );
+                                    },
                                 );
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(50.0, 16.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.1}%", prob * 100.0))
-                                        .font(FontId::new(11.5, FontFamily::Monospace))
-                                        .color(p.text_primary),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(50.0, 16.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.1}%", prob * 100.0))
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.text_primary),
+                                        );
+                                    },
                                 );
-                            },
-                        );
-                        progress_bar(ui, p, prob as f32, bar_col, 7.0);
-                    });
+                                progress_bar(ui, p, prob as f32, bar_col, 7.0);
+                            });
+                        }
+                        VisualizerScope::Both => {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(58.0, 18.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(label)
+                                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                                .color(p.text_secondary),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(92.0, 18.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.0}% / {:.0}%",
+                                                solo_p * 100.0,
+                                                pool_p * 100.0
+                                            ))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(p.text_primary),
+                                        );
+                                    },
+                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    progress_bar(ui, p, solo_p as f32, p.info, 4.0);
+                                    progress_bar(ui, p, pool_p as f32, p.success, 4.0);
+                                });
+                            });
+                        }
+                    }
                     ui.add_space(4.0);
                 }
             };
 
             let render_spark = |ui: &mut Ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Live Hashrate Telemetry")
-                            .font(FontId::new(12.0, font_semibold()))
-                            .color(p.text_secondary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if scope != VisualizerScope::Pool {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(if is_mining {
-                                fmt_hashrate(hps as f64)
-                            } else {
-                                "0 H/s".into()
-                            })
-                            .font(FontId::new(12.0, FontFamily::Monospace))
-                            .color(if is_mining {
-                                p.success
-                            } else {
-                                p.text_muted
-                            }),
+                            RichText::new("This Machine Hashrate")
+                                .font(FontId::new(12.0, font_semibold()))
+                                .color(p.text_secondary),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if is_mining {
+                                    fmt_hashrate(hps as f64)
+                                } else {
+                                    "0 H/s".into()
+                                })
+                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                .color(if is_mining { p.success } else { p.text_muted }),
+                            );
+                        });
                     });
-                });
-                ui.add_space(6.0);
-                let samples: Vec<u64> = self.hashrate_history.iter().copied().collect();
-                sparkline_chart(
-                    ui,
-                    p,
-                    &samples,
-                    if is_mining { p.success } else { p.accent },
-                    86.0,
-                );
+                    ui.add_space(4.0);
+                    let samples: Vec<u64> = self.hashrate_history.iter().copied().collect();
+                    let h = if scope == VisualizerScope::Both {
+                        44.0
+                    } else {
+                        86.0
+                    };
+                    sparkline_chart(
+                        ui,
+                        p,
+                        &samples,
+                        if is_mining { p.success } else { p.info },
+                        h,
+                    );
+                }
+                if scope != VisualizerScope::Machine {
+                    if scope == VisualizerScope::Both {
+                        ui.add_space(8.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Pool Aggregate Hashrate")
+                                .font(FontId::new(12.0, font_semibold()))
+                                .color(p.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(fmt_hashrate(pool_hps as f64))
+                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                    .color(if pool_hps > 0 { p.accent } else { p.text_muted }),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let pool_samples: Vec<u64> = self.pool_hashrate_history.iter().copied().collect();
+                    let h = if scope == VisualizerScope::Both {
+                        44.0
+                    } else {
+                        86.0
+                    };
+                    sparkline_chart(ui, p, &pool_samples, p.accent, h);
+                }
             };
 
             if ui.available_width() >= 640.0 {
@@ -645,6 +1358,407 @@ impl ScrupleApp {
                 render_odds(ui);
                 ui.add_space(10.0);
                 render_spark(ui);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- Pool Workers & Account Breakdown
+
+    fn render_pool_breakdown_card(
+        &self,
+        ui: &mut Ui,
+        p: &Palette,
+        local_hps: u64,
+        pool: &MergedPoolTelemetry,
+    ) {
+        card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                card_eyebrow(ui, p, "Pool Workers & Payout Telemetry");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pool.configured {
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!("Min Payout {} {TICKER}", fmt_xsl(pool.min_payout_grains)),
+                            p.text_secondary,
+                        );
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!(
+                                "Pool Paid {} {TICKER}",
+                                fmt_xsl(pool.total_paid_grains)
+                            ),
+                            p.info,
+                        );
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!(
+                                "{} / {} confirmed blk",
+                                pool.blocks_confirmed, pool.blocks_found
+                            ),
+                            p.success,
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            if !pool.configured {
+                ui.label(
+                    RichText::new(
+                        "No pool configured yet — open Overview -> Pool Mining and add any scruple-pool-v1 ws:// or wss:// server to monitor pool workers and balances here.",
+                    )
+                    .font(FontId::new(12.5, FontFamily::Proportional))
+                    .color(p.text_muted),
+                );
+                return;
+            }
+
+            if let Some(ref err) = pool.last_error {
+                if !pool.rest_ok && !pool.connected_ws {
+                    ui.label(
+                        RichText::new(format!("Pool REST poll note: {err}"))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(p.warning),
+                    );
+                    ui.add_space(6.0);
+                }
+            }
+
+            // Your payout address account summary on the pool
+            inset_well(ui, p, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
+                    ui.label(
+                        RichText::new("Your Pool Account:")
+                            .font(FontId::new(12.0, font_semibold()))
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Pending {} {TICKER}", fmt_xsl(pool.pending_grains)))
+                            .font(FontId::new(12.0, font_bold()))
+                            .color(p.accent),
+                    );
+                    ui.label(
+                        RichText::new(format!("Paid {} {TICKER}", fmt_xsl(pool.paid_grains)))
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(p.success),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Shares {} ok / {} rej",
+                            pool.accepted_shares, pool.rejected_shares
+                        ))
+                        .font(FontId::new(11.5, FontFamily::Monospace))
+                        .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Round {} sh", pool.round_shares))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(p.text_muted),
+                    );
+                    if pool.pool_hps > 0 && local_hps > 0 {
+                        let share = (local_hps as f64 / pool.pool_hps as f64).min(1.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "This machine: {:.1}% (~{:.4} {TICKER}/blk)",
+                                share * 100.0,
+                                0.99 * share
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(p.info),
+                        );
+                    }
+                });
+            });
+
+            if !pool.worker_list.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Connected Pool Workers ({} active across {} miner{})",
+                        pool.active_workers,
+                        pool.unique_miners,
+                        if pool.unique_miners == 1 { "" } else { "s" }
+                    ))
+                    .font(FontId::new(12.0, font_semibold()))
+                    .color(p.text_secondary),
+                );
+                ui.add_space(4.0);
+                for (idx, w) in pool.worker_list.iter().take(8).enumerate() {
+                    let bg = if idx % 2 == 1 {
+                        p.bg_inset
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let wname = if w.worker_name.is_empty() {
+                        "default"
+                    } else {
+                        w.worker_name.as_str()
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [135.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(wname)
+                                            .font(FontId::new(11.5, font_semibold()))
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_sized(
+                                    [155.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(short(&w.address_short, 8))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_sized(
+                                    [95.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(fmt_hashrate(w.reported_hps as f64))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.success),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Diff {} · Best {}",
+                                        fmt_compact_num(w.share_difficulty as f64),
+                                        fmt_compact_num(w.best_difficulty as f64)
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(p.text_secondary),
+                                );
+                            });
+                        });
+                }
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- #3 Network Difficulty & LWMA Retarget Chart
+
+    fn render_network_difficulty_card(
+        &self,
+        ui: &mut Ui,
+        tip_height: u64,
+        next_target_bits: u32,
+        diff_summary: &NetworkDifficultySummary,
+        series: &[BlockAnalyticsPoint],
+        p: &Palette,
+    ) {
+        let delta_sign = if diff_summary.step_delta_pct >= 0.0 {
+            "+"
+        } else {
+            ""
+        };
+        let delta_col = if diff_summary.step_delta_pct > 0.5 {
+            p.warning
+        } else if diff_summary.step_delta_pct < -0.5 {
+            p.success
+        } else {
+            p.info
+        };
+
+        card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                card_eyebrow(ui, p, "Network Difficulty & 60-Block LWMA Retarget");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    pill_badge(
+                        ui,
+                        p,
+                        &format!("{delta_sign}{:.1}% next", diff_summary.step_delta_pct),
+                        delta_col,
+                    );
+                    pill_badge(
+                        ui,
+                        p,
+                        &format!("{:.2}× genesis", diff_summary.genesis_multiple),
+                        p.text_secondary,
+                    );
+                    pill_badge(
+                        ui,
+                        p,
+                        &format!(
+                            "Next #{} · {} (0x{:08x})",
+                            tip_height.saturating_add(1),
+                            fmt_compact_num(diff_summary.next_expected_hashes),
+                            next_target_bits
+                        ),
+                        p.info,
+                    );
+                });
+            });
+            ui.add_space(10.0);
+
+            let width = ui.available_width().max(200.0);
+            let height = 155.0;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            let painter = ui.painter();
+
+            painter.rect(
+                rect,
+                CornerRadius::same(8),
+                p.bg_inset,
+                Stroke::new(1.0, p.border_subtle),
+                egui::StrokeKind::Inside,
+            );
+
+            if series.is_empty() {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Waiting for chain blocks…",
+                    FontId::new(12.0, FontFamily::Proportional),
+                    p.text_muted,
+                );
+                return;
+            }
+
+            let inner = rect.shrink2(Vec2::new(10.0, 16.0));
+            let mut min_v = diff_summary.next_expected_hashes;
+            let mut max_v = diff_summary.next_expected_hashes;
+            for pt in series {
+                let d = pt.expected_hashes.max(1.0);
+                min_v = min_v.min(d);
+                max_v = max_v.max(d);
+            }
+            let lo = (min_v * 0.90).max(0.0);
+            let hi = (max_v * 1.08).max(lo + 1.0);
+            let span = hi - lo;
+
+            for frac in [0.25_f32, 0.5, 0.75] {
+                let y = inner.max.y - inner.height() * frac;
+                painter.line_segment(
+                    [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
+                    Stroke::new(1.0, p.border_subtle),
+                );
+            }
+
+            let total_pts = series.len() + 1; // +1 for projected Next Block #{tip_height + 1}
+            let step_x = inner.width() / (total_pts.saturating_sub(1).max(1)) as f32;
+            let mut pts: Vec<Pos2> = Vec::with_capacity(total_pts);
+            for (i, b) in series.iter().enumerate() {
+                let x = inner.min.x + i as f32 * step_x;
+                let norm = ((b.expected_hashes.max(1.0) - lo) / span).clamp(0.0, 1.0) as f32;
+                let y = inner.max.y - norm * inner.height();
+                pts.push(Pos2::new(x, y));
+            }
+            let next_norm = ((diff_summary.next_expected_hashes - lo) / span).clamp(0.0, 1.0) as f32;
+            let next_pt = Pos2::new(
+                inner.min.x + series.len() as f32 * step_x,
+                inner.max.y - next_norm * inner.height(),
+            );
+
+            let fill_col =
+                Color32::from_rgba_unmultiplied(p.info.r(), p.info.g(), p.info.b(), 36);
+            for w in pts.windows(2) {
+                let quad = vec![
+                    w[0],
+                    w[1],
+                    Pos2::new(w[1].x, inner.max.y),
+                    Pos2::new(w[0].x, inner.max.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(quad, fill_col, Stroke::NONE));
+            }
+            if let Some(&last_hist) = pts.last() {
+                let quad = vec![
+                    last_hist,
+                    next_pt,
+                    Pos2::new(next_pt.x, inner.max.y),
+                    Pos2::new(last_hist.x, inner.max.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    quad,
+                    Color32::from_rgba_unmultiplied(delta_col.r(), delta_col.g(), delta_col.b(), 28),
+                    Stroke::NONE,
+                ));
+                painter.line_segment([last_hist, next_pt], Stroke::new(2.0, delta_col));
+            }
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, p.info)));
+            }
+            painter.circle_filled(next_pt, 4.0, delta_col);
+
+            painter.text(
+                Pos2::new(inner.min.x + 2.0, inner.min.y - 3.0),
+                egui::Align2::LEFT_TOP,
+                format!("Peak {} hashes", fmt_compact_num(max_v)),
+                FontId::new(10.0, FontFamily::Monospace),
+                p.text_muted,
+            );
+            painter.text(
+                Pos2::new(inner.min.x + 2.0, inner.max.y + 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("Low {} hashes", fmt_compact_num(min_v)),
+                FontId::new(10.0, FontFamily::Monospace),
+                p.text_muted,
+            );
+            painter.text(
+                Pos2::new(inner.max.x - 2.0, inner.min.y - 3.0),
+                egui::Align2::RIGHT_TOP,
+                format!("LWMA Next #{}", tip_height.saturating_add(1)),
+                FontId::new(10.0, FontFamily::Monospace),
+                delta_col,
+            );
+
+            if let Some(pos) = resp.hover_pos() {
+                let rel = ((pos.x - inner.min.x) / step_x).round() as isize;
+                if rel >= 0 && (rel as usize) < series.len() {
+                    let idx = rel as usize;
+                    let b = &series[idx];
+                    let pt = pts[idx];
+                    let prev_hashes = if idx > 0 {
+                        series[idx - 1].expected_hashes.max(1.0)
+                    } else {
+                        b.expected_hashes.max(1.0)
+                    };
+                    let step_pct = ((b.expected_hashes - prev_hashes) / prev_hashes) * 100.0;
+                    let gen_mult =
+                        b.expected_hashes / diff_summary.genesis_expected_hashes.max(1.0);
+                    painter.line_segment(
+                        [Pos2::new(pt.x, inner.min.y), Pos2::new(pt.x, inner.max.y)],
+                        Stroke::new(1.0, p.border_default),
+                    );
+                    painter.circle_filled(pt, 4.0, p.info);
+                    resp.on_hover_text(format!(
+                        "Block #{}\nDifficulty: ~{} hashes ({:.2}× genesis)\nStep Delta: {:+.2}%\nTarget Bits: 0x{:08x}\nInterval: {}",
+                        b.height,
+                        fmt_compact_num(b.expected_hashes),
+                        gen_mult,
+                        step_pct,
+                        b.target_bits,
+                        b.interval_secs
+                            .map(fmt_duration_short)
+                            .unwrap_or_else(|| "—".into())
+                    ));
+                } else if rel as usize == series.len() {
+                    painter.line_segment(
+                        [Pos2::new(next_pt.x, inner.min.y), Pos2::new(next_pt.x, inner.max.y)],
+                        Stroke::new(1.0, p.border_default),
+                    );
+                    resp.on_hover_text(format!(
+                        "Projected Next Block #{}\nLWMA Difficulty: ~{} hashes ({:.2}× genesis)\nRetarget vs Tip: {:+.2}%\nTarget Bits: 0x{:08x}",
+                        tip_height.saturating_add(1),
+                        fmt_compact_num(diff_summary.next_expected_hashes),
+                        diff_summary.genesis_multiple,
+                        diff_summary.step_delta_pct,
+                        next_target_bits
+                    ));
+                }
             }
         });
     }
@@ -1359,5 +2473,93 @@ mod tests {
         assert_eq!(fmt_target_compact(300), "5m");
         assert_eq!(fmt_target_compact(90), "1m 30s");
         assert_eq!(fmt_target_compact(45), "45s");
+    }
+
+    #[test]
+    fn randomx_epoch_and_network_difficulty_helpers() {
+        let e0 = compute_randomx_epoch_info(736);
+        assert_eq!(e0.epoch_index, 0);
+        assert_eq!(e0.blocks_into_epoch, 736);
+        assert_eq!(e0.blocks_until_rotation, 2112 - 736);
+        assert_eq!(e0.epoch_span, 2112);
+
+        let e0_last = compute_randomx_epoch_info(2111);
+        assert_eq!(e0_last.epoch_index, 0);
+        assert_eq!(e0_last.blocks_until_rotation, 1);
+
+        let e1 = compute_randomx_epoch_info(2112);
+        assert_eq!(e1.epoch_index, 1);
+        assert_eq!(e1.blocks_into_epoch, 0);
+        assert_eq!(e1.blocks_until_rotation, 2048);
+        assert_eq!(e1.epoch_span, 2048);
+
+        let main_params = NetworkParams::for_network(scruple::params::Network::Mainnet);
+        let tip_pt = BlockAnalyticsPoint {
+            height: 736,
+            timestamp: 1_796_620_000,
+            interval_secs: Some(300),
+            target_bits: main_params.initial_target_bits,
+            expected_hashes: target_expected_hashes(main_params.initial_target_bits),
+            implied_hashrate: 3_495.0,
+            tx_count: 1,
+            bytes: 200,
+            miner_address: "xsl1test".into(),
+        };
+        let ds = compute_network_difficulty_summary(
+            scruple::params::Network::Mainnet,
+            0x1e07_ffff, // half target -> 2x harder than tip & genesis
+            &[tip_pt],
+        );
+        assert!(ds.genesis_multiple > 1.9 && ds.genesis_multiple < 2.1);
+        assert!(ds.step_delta_pct > 90.0 && ds.step_delta_pct < 110.0);
+    }
+
+    #[test]
+    fn merge_pool_telemetry_combines_ws_and_rest_cleanly() {
+        let ws = PoolStatusSnapshot {
+            connected: true,
+            pool_name: "Mycelium Pool".into(),
+            pool_url: "wss://pool.mycelium.social/ws".into(),
+            fee_bps: 100,
+            pool_hps: 1950,
+            pool_workers: 2,
+            pending_grains: 500_000,
+            accepted_shares: 12,
+            best_difficulty: 9_000,
+            ..Default::default()
+        };
+        let rest = PoolRestOverview {
+            pool_name: "Mycelium Pool".into(),
+            fee_bps: 100,
+            coinbase_maturity: 24,
+            min_payout_grains: 10_000_000,
+            active_workers: 3,
+            unique_miners_connected: 2,
+            pool_hashrate_hps: 1800,
+            blocks_found: 4,
+            blocks_confirmed: 3,
+            total_paid_grains: 297_000_000,
+            miner_account: Some(scruple::pool::PoolAccountSummary {
+                paid_grains: 99_000_000,
+                best_difficulty: 12_500,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let merged = merge_pool_telemetry(
+            Some(&ws),
+            Some(&rest),
+            None,
+            None,
+            None,
+        );
+        assert!(merged.connected_ws);
+        assert!(merged.rest_ok);
+        assert_eq!(merged.pool_hps, 1950);
+        assert_eq!(merged.active_workers, 3);
+        assert_eq!(merged.pending_grains, 500_000);
+        assert_eq!(merged.paid_grains, 99_000_000);
+        assert_eq!(merged.best_difficulty, 12_500);
+        assert_eq!(merged.blocks_found, 4);
     }
 }

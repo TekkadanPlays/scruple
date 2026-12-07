@@ -2603,6 +2603,8 @@ dependencies = [
  "randomx-rs",
  "redb",
  "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sqisign-rs",
