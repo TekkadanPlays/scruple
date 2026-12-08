@@ -207,9 +207,66 @@ pub struct PoolWorkerSummary {
     pub worker_id: String,
     pub address_short: String,
     pub worker_name: String,
+    pub agent: String,
     pub reported_hps: u64,
     pub share_difficulty: u64,
     pub best_difficulty: u64,
+    pub connected_secs: u64,
+}
+
+/// Client/agent fleet aggregate returned by `scruple-pool` `/api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolClientAgentSummary {
+    pub agent: String,
+    pub workers: usize,
+    pub hashrate_hps: u64,
+    pub best_difficulty: u64,
+}
+
+/// Anonymous best-roll entry returned by `scruple-pool` `/api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolHighScoreEntry {
+    pub rank: usize,
+    pub best_difficulty: u64,
+    pub agent: String,
+    pub timestamp: u64,
+}
+
+/// Rolling pool hashrate sample returned by `scruple-pool` `/api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolHashratePoint {
+    pub timestamp: u64,
+    pub hashrate_hps: u64,
+    pub active_workers: usize,
+}
+
+/// Recent pool block summary returned by `scruple-pool` `/api/v1/blocks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolBlockSummary {
+    pub height: u64,
+    pub hash_hex: String,
+    pub reward_grains: u64,
+    pub fee_grains: u64,
+    pub timestamp: u64,
+    pub status: String,
+    pub settled: bool,
+    pub effort_pct: f64,
+}
+
+/// Recent batch payout summary returned by `scruple-pool` `/api/v1/payouts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolPayoutSummary {
+    pub id: u64,
+    pub txid_hex: String,
+    pub total_grains: u64,
+    pub fee_paid_grains: u64,
+    pub recipient_count: usize,
+    pub timestamp: u64,
 }
 
 /// Per-address ledger summary returned by `scruple-pool` REST `/api/v1/miner/{addr}`.
@@ -226,8 +283,9 @@ pub struct PoolAccountSummary {
     pub last_seen: u64,
 }
 
-/// Combined REST telemetry snapshot fetched from a `scruple-pool` server (`/api/v1/stats` + `/api/v1/miner/{addr}`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Combined REST telemetry snapshot fetched from a `scruple-pool` server
+/// (`/api/v1/stats`, `/api/v1/blocks`, `/api/v1/payouts`, and `/api/v1/miner/{addr}`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PoolRestOverview {
     pub pool_name: String,
@@ -240,13 +298,28 @@ pub struct PoolRestOverview {
     pub active_workers: usize,
     pub unique_miners_connected: usize,
     pub pool_hashrate_hps: u64,
+    pub pool_hashrate_1h_hps: u64,
+    pub uptime_secs: u64,
     pub round_shares: u64,
+    pub pool_round_shares: u64,
+    pub pool_round_work: u64,
+    pub current_effort_pct: f64,
+    pub expected_block_eta_secs: u64,
+    pub pool_network_share_pct: f64,
     pub blocks_found: usize,
     pub blocks_confirmed: usize,
     pub total_paid_grains: u64,
     pub active_worker_list: Vec<PoolWorkerSummary>,
+    pub client_agents: Vec<PoolClientAgentSummary>,
+    pub high_scores: Vec<PoolHighScoreEntry>,
+    pub hashrate_history: Vec<PoolHashratePoint>,
+    pub miner_found: bool,
     pub miner_account: Option<PoolAccountSummary>,
     pub miner_workers: Vec<PoolWorkerSummary>,
+    pub estimated_pplns_share_pct: f64,
+    pub estimated_next_block_grains: u64,
+    pub recent_blocks: Vec<PoolBlockSummary>,
+    pub recent_payouts: Vec<PoolPayoutSummary>,
 }
 
 const MAX_POOL_HTTP_BYTES: usize = 256 * 1024;
@@ -530,11 +603,21 @@ struct RestStatsPayload {
     active_workers: usize,
     unique_miners_connected: usize,
     pool_hashrate_hps: u64,
+    pool_hashrate_1h_hps: u64,
+    uptime_secs: u64,
     round_shares: u64,
+    pool_round_shares: u64,
+    pool_round_work: u64,
+    current_effort_pct: f64,
+    expected_block_eta_secs: u64,
+    pool_network_share_pct: f64,
     blocks_found: usize,
     blocks_confirmed: usize,
     total_paid_grains: u64,
     active_worker_list: Vec<PoolWorkerSummary>,
+    client_agents: Vec<PoolClientAgentSummary>,
+    high_scores: Vec<PoolHighScoreEntry>,
+    hashrate_history: Vec<PoolHashratePoint>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -543,6 +626,20 @@ struct RestMinerLookupPayload {
     found: bool,
     account: PoolAccountSummary,
     active_workers: Vec<PoolWorkerSummary>,
+    estimated_pplns_share_pct: f64,
+    estimated_next_block_grains: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RestPayoutPayload {
+    id: u64,
+    txid_hex: String,
+    total_grains: u64,
+    fee_paid_grains: u64,
+    recipient_count: usize,
+    recipients: Vec<serde_json::Value>,
+    timestamp: u64,
 }
 
 /// Fetch live pool stats + optional miner account lookup over HTTP/HTTPS from a `scruple-pool` URL.
@@ -555,8 +652,11 @@ pub fn fetch_pool_rest_overview(
     let stats_path = format!("{base_prefix}/api/v1/stats");
     let stats: RestStatsPayload = http_get_json(use_tls, &host, port, &stats_path)?;
 
+    let mut miner_found = false;
     let mut miner_account: Option<PoolAccountSummary> = None;
     let mut miner_workers: Vec<PoolWorkerSummary> = Vec::new();
+    let mut estimated_pplns_share_pct = 0.0;
+    let mut estimated_next_block_grains = 0;
     if let Some(raw_addr) = payout_address.map(str::trim).filter(|a| !a.is_empty()) {
         let mut candidates = vec![raw_addr.to_string()];
         if let Ok((ver, hash, _)) = parse_address_for_network(raw_addr, network) {
@@ -573,8 +673,11 @@ pub fn fetch_pool_rest_overview(
             let path = format!("{base_prefix}/api/v1/miner/{}", pct_encode_path_segment(&candidate));
             if let Ok(resp) = http_get_json::<RestMinerLookupPayload>(use_tls, &host, port, &path) {
                 if resp.found || !resp.active_workers.is_empty() || miner_account.is_none() {
+                    miner_found = resp.found;
                     miner_account = Some(resp.account);
                     miner_workers = resp.active_workers;
+                    estimated_pplns_share_pct = resp.estimated_pplns_share_pct;
+                    estimated_next_block_grains = resp.estimated_next_block_grains;
                 }
                 if resp.found {
                     break;
@@ -582,6 +685,31 @@ pub fn fetch_pool_rest_overview(
             }
         }
     }
+
+    let blocks_path = format!("{base_prefix}/api/v1/blocks");
+    let mut recent_blocks: Vec<PoolBlockSummary> =
+        http_get_json(use_tls, &host, port, &blocks_path).unwrap_or_default();
+    recent_blocks.truncate(15);
+
+    let payouts_path = format!("{base_prefix}/api/v1/payouts");
+    let raw_payouts: Vec<RestPayoutPayload> =
+        http_get_json(use_tls, &host, port, &payouts_path).unwrap_or_default();
+    let recent_payouts: Vec<PoolPayoutSummary> = raw_payouts
+        .into_iter()
+        .take(15)
+        .map(|p| PoolPayoutSummary {
+            id: p.id,
+            txid_hex: p.txid_hex,
+            total_grains: p.total_grains,
+            fee_paid_grains: p.fee_paid_grains,
+            recipient_count: if p.recipient_count > 0 {
+                p.recipient_count
+            } else {
+                p.recipients.len()
+            },
+            timestamp: p.timestamp,
+        })
+        .collect();
 
     Ok(PoolRestOverview {
         pool_name: stats.pool_name,
@@ -594,13 +722,28 @@ pub fn fetch_pool_rest_overview(
         active_workers: stats.active_workers,
         unique_miners_connected: stats.unique_miners_connected,
         pool_hashrate_hps: stats.pool_hashrate_hps,
+        pool_hashrate_1h_hps: stats.pool_hashrate_1h_hps,
+        uptime_secs: stats.uptime_secs,
         round_shares: stats.round_shares,
+        pool_round_shares: stats.pool_round_shares,
+        pool_round_work: stats.pool_round_work,
+        current_effort_pct: stats.current_effort_pct,
+        expected_block_eta_secs: stats.expected_block_eta_secs,
+        pool_network_share_pct: stats.pool_network_share_pct,
         blocks_found: stats.blocks_found,
         blocks_confirmed: stats.blocks_confirmed,
         total_paid_grains: stats.total_paid_grains,
         active_worker_list: stats.active_worker_list,
+        client_agents: stats.client_agents,
+        high_scores: stats.high_scores,
+        hashrate_history: stats.hashrate_history,
+        miner_found,
         miner_account,
         miner_workers,
+        estimated_pplns_share_pct,
+        estimated_next_block_grains,
+        recent_blocks,
+        recent_payouts,
     })
 }
 
@@ -1341,7 +1484,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let srv = thread::spawn(move || {
-            for stream_res in listener.incoming().take(3) {
+            for stream_res in listener.incoming().take(5) {
                 let mut stream = stream_res.unwrap();
                 let mut req_buf = [0u8; 2048];
                 let n = stream.read(&mut req_buf).unwrap();
@@ -1365,13 +1508,27 @@ mod tests {
                             "active_workers": 2,
                             "unique_miners_connected": 2,
                             "pool_hashrate_hps": 1800,
+                            "pool_hashrate_1h_hps": 1750,
+                            "uptime_secs": 3600,
                             "round_shares": 42,
+                            "pool_round_shares": 120,
+                            "current_effort_pct": 84.5,
+                            "expected_block_eta_secs": 600,
+                            "pool_network_share_pct": 12.5,
                             "blocks_found": 3,
                             "blocks_confirmed": 2,
                             "total_paid_grains": 198_000_000u64,
-                            "active_worker_list": [
-                                { "worker_id": "w1", "address_short": "xsl1p..", "worker_name": "phone", "reported_hps": 110, "share_difficulty": 1024, "best_difficulty": 2048 }
-                            ]
+                            "client_agents": [
+                                { "agent": "scruple-gui/0.0.4", "workers": 1, "hashrate_hps": 1690, "best_difficulty": 4096 }
+                            ],
+                            "high_scores": [
+                                { "rank": 1, "best_difficulty": 4096, "agent": "scruple-gui/0.0.4", "timestamp": 1796700000u64 }
+                            ],
+                            "hashrate_history": [
+                                { "timestamp": 1796699940u64, "hashrate_hps": 1700, "active_workers": 2 },
+                                { "timestamp": 1796700000u64, "hashrate_hps": 1800, "active_workers": 2 }
+                            ],
+                            "active_worker_list": []
                         })
                         .to_string(),
                         false,
@@ -1398,12 +1555,30 @@ mod tests {
                             "best_difficulty": 4096,
                             "blocks_found": 1
                         },
+                        "estimated_pplns_share_pct": 48.2,
+                        "estimated_next_block_grains": 47_718_000u64,
                         "active_workers": [
-                            { "worker_id": "w2", "address_short": "xsl1p..", "worker_name": "desktop", "reported_hps": 1690, "share_difficulty": 8192, "best_difficulty": 4096 }
+                            { "worker_id": "w2", "address_short": "xsl1p..", "worker_name": "desktop", "agent": "scruple-gui/0.0.4", "reported_hps": 1690, "share_difficulty": 8192, "best_difficulty": 4096, "connected_secs": 320 }
                         ]
                     })
                     .to_string();
                     (b, true)
+                } else if path == "/api/v1/blocks" {
+                    (
+                        serde_json::json!([
+                            { "height": 739, "hash_hex": "aa", "reward_grains": 100_000_000u64, "fee_grains": 1_000_000u64, "timestamp": 1796699800u64, "status": "confirmed", "settled": true, "effort_pct": 92.4 }
+                        ])
+                        .to_string(),
+                        false,
+                    )
+                } else if path == "/api/v1/payouts" {
+                    (
+                        serde_json::json!([
+                            { "id": 1, "txid_hex": "bb", "total_grains": 99_000_000u64, "fee_paid_grains": 452u64, "recipients": [], "recipient_count": 3, "timestamp": 1796699900u64 }
+                        ])
+                        .to_string(),
+                        false,
+                    )
                 } else {
                     ("{}".into(), false)
                 };
@@ -1431,12 +1606,32 @@ mod tests {
         .unwrap();
         assert_eq!(overview.pool_name, "Test Pool");
         assert_eq!(overview.pool_hashrate_hps, 1800);
+        assert_eq!(overview.pool_hashrate_1h_hps, 1750);
+        assert!((overview.current_effort_pct - 84.5).abs() < 0.01);
         assert_eq!(overview.active_workers, 2);
+        assert_eq!(overview.client_agents.len(), 1);
+        assert_eq!(overview.high_scores.len(), 1);
+        assert_eq!(overview.hashrate_history.len(), 2);
+        assert!(overview.miner_found);
+        assert_eq!(overview.estimated_next_block_grains, 47_718_000);
         let acct = overview.miner_account.unwrap();
         assert_eq!(acct.pending_grains, 1_500_000);
         assert_eq!(acct.paid_grains, 99_000_000);
         assert_eq!(overview.miner_workers.len(), 1);
         assert_eq!(overview.miner_workers[0].worker_name, "desktop");
+        assert_eq!(overview.miner_workers[0].agent, "scruple-gui/0.0.4");
+        assert_eq!(overview.recent_blocks.len(), 1);
+        assert_eq!(overview.recent_payouts.len(), 1);
+        assert_eq!(overview.recent_payouts[0].recipient_count, 3);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn rest_stats_deserializes_minimal_legacy_json() {
+        let min: RestStatsPayload = serde_json::from_str(r#"{"pool_name":"Legacy","height":12}"#).unwrap();
+        assert_eq!(min.pool_name, "Legacy");
+        assert_eq!(min.height, 12);
+        assert!(min.client_agents.is_empty());
+        assert!(min.hashrate_history.is_empty());
     }
 }

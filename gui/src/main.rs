@@ -8,6 +8,7 @@ mod fees;
 mod icons;
 mod miner;
 mod multisig;
+mod pool_view;
 mod power;
 mod snapshot;
 mod theme;
@@ -47,10 +48,11 @@ use miner::{
     spawn_single_block_miner, MinerControl, SavedPoolEntry,
 };
 use multisig::MultisigState;
+use pool_view::PoolSubTab;
 use power::ActivityGuard;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
-use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerScope};
+use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerView};
 use wallet_store::{ActiveWallet, WalletFileInfo};
 
 // ---------------------------------------------------------------- constants
@@ -297,6 +299,7 @@ pub(crate) enum Tab {
     Receive,
     Multisig,
     Visualizer,
+    Pool,
     Node,
 }
 
@@ -489,7 +492,9 @@ pub(crate) struct ScrupleApp {
     pub(crate) snapshot: Arc<Mutex<UiSnapshot>>,
     pub(crate) wallet_dirty: Arc<AtomicBool>,
     pub(crate) visualizer_active: Arc<AtomicBool>,
-    pub(crate) visualizer_scope: VisualizerScope,
+    pub(crate) visualizer_view: VisualizerView,
+    pub(crate) pool_poller_active: Arc<AtomicBool>,
+    pub(crate) pool_sub_tab: PoolSubTab,
     pub(crate) pool_hashrate_history: VecDeque<u64>,
     pub(crate) pool_poller_state: Arc<Mutex<PoolPollerShared>>,
     pub(crate) pool_poller_wake: Arc<AtomicBool>,
@@ -518,6 +523,7 @@ pub(crate) struct ScrupleApp {
     pub(crate) saved_pools: Vec<SavedPoolEntry>,
     pub(crate) selected_pool_idx: usize,
     pub(crate) adding_pool: bool,
+    pub(crate) editing_pool_idx: Option<usize>,
     pub(crate) new_pool_name: String,
     pub(crate) new_pool_url: String,
     pub(crate) new_pool_worker: String,
@@ -589,20 +595,16 @@ impl ScrupleApp {
         });
 
         let saved_pools = load_saved_pools(&data_dir);
+        let pool_poller_active = Arc::new(AtomicBool::new(initial_tab == Tab::Pool));
         let pool_poller_state = Arc::new(Mutex::new(PoolPollerShared::default()));
         let pool_poller_wake = Arc::new(AtomicBool::new(false));
         let pool_poller_handle = spawn_pool_visualizer_poller(
             network,
             Arc::clone(&pool_poller_state),
-            Arc::clone(&visualizer_active),
+            Arc::clone(&pool_poller_active),
             Arc::clone(&pool_poller_wake),
             Arc::clone(&snapshot_stop),
         );
-        let visualizer_scope = if saved_pools.is_empty() {
-            VisualizerScope::Machine
-        } else {
-            VisualizerScope::Both
-        };
 
         Self {
             ctx,
@@ -613,7 +615,9 @@ impl ScrupleApp {
             snapshot,
             wallet_dirty,
             visualizer_active,
-            visualizer_scope,
+            visualizer_view: VisualizerView::NetworkPow,
+            pool_poller_active,
+            pool_sub_tab: PoolSubTab::RoundAndHistory,
             pool_hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
             pool_poller_state,
             pool_poller_wake,
@@ -637,6 +641,7 @@ impl ScrupleApp {
             saved_pools,
             selected_pool_idx: 0,
             adding_pool: false,
+            editing_pool_idx: None,
             new_pool_name: String::new(),
             new_pool_url: String::new(),
             new_pool_worker: "desktop".into(),
@@ -1062,6 +1067,37 @@ impl ScrupleApp {
         ));
     }
 
+    pub(crate) fn begin_add_pool(&mut self) {
+        self.editing_pool_idx = None;
+        self.adding_pool = true;
+        self.new_pool_name.clear();
+        self.new_pool_url.clear();
+        if self.new_pool_worker.trim().is_empty() {
+            self.new_pool_worker = "desktop".to_string();
+        }
+        self.new_pool_addr.clear();
+    }
+
+    pub(crate) fn begin_edit_selected_pool(&mut self) {
+        if let Some(entry) = self.saved_pools.get(self.selected_pool_idx).cloned() {
+            self.editing_pool_idx = Some(self.selected_pool_idx);
+            self.adding_pool = true;
+            self.new_pool_name = entry.name;
+            self.new_pool_url = entry.url;
+            self.new_pool_worker = if entry.worker.trim().is_empty() {
+                "desktop".to_string()
+            } else {
+                entry.worker
+            };
+            self.new_pool_addr = entry.custom_address;
+        }
+    }
+
+    pub(crate) fn cancel_pool_editor(&mut self) {
+        self.adding_pool = false;
+        self.editing_pool_idx = None;
+    }
+
     pub(crate) fn add_saved_pool(&mut self) {
         let name = self.new_pool_name.trim().to_string();
         let url = match scruple::pool::validate_pool_url(&self.new_pool_url) {
@@ -1072,7 +1108,7 @@ impl ScrupleApp {
             }
         };
         if name.is_empty() {
-            self.set_err("Pool label cannot be empty.");
+            self.set_err("Pool Display Name cannot be empty.");
             return;
         }
         let custom_addr = self.new_pool_addr.trim().to_string();
@@ -1087,22 +1123,38 @@ impl ScrupleApp {
         } else {
             self.new_pool_worker.trim().to_string()
         };
-        self.saved_pools.push(SavedPoolEntry {
+        let entry = SavedPoolEntry {
             name: name.clone(),
             url,
             worker,
             custom_address: custom_addr,
-        });
-        self.selected_pool_idx = self.saved_pools.len() - 1;
+        };
+        let was_edit = if let Some(idx) = self.editing_pool_idx.filter(|&i| i < self.saved_pools.len()) {
+            self.saved_pools[idx] = entry;
+            self.selected_pool_idx = idx;
+            true
+        } else {
+            self.saved_pools.push(entry);
+            self.selected_pool_idx = self.saved_pools.len() - 1;
+            false
+        };
         if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
             self.set_err(e);
             return;
         }
         self.adding_pool = false;
+        self.editing_pool_idx = None;
         self.new_pool_name.clear();
         self.new_pool_url.clear();
         self.new_pool_addr.clear();
-        self.set_ok(format!("Saved pool profile `{name}`."));
+        self.pool_hashrate_history.clear();
+        self.sync_pool_visualizer_target();
+        self.pool_poller_wake.store(true, Ordering::Release);
+        self.set_ok(if was_edit {
+            format!("Updated pool profile `{name}`.")
+        } else {
+            format!("Saved pool profile `{name}`.")
+        });
     }
 
     pub(crate) fn remove_selected_pool(&mut self) {
@@ -1117,6 +1169,10 @@ impl ScrupleApp {
                 self.set_err(e);
                 return;
             }
+            self.adding_pool = false;
+            self.editing_pool_idx = None;
+            self.pool_hashrate_history.clear();
+            self.sync_pool_visualizer_target();
             self.set_ok(format!("Removed pool profile `{}`.", removed.name));
         }
     }
@@ -1613,6 +1669,8 @@ impl eframe::App for ScrupleApp {
         self.render_sidebar(ui, &snap, &palette);
         self.visualizer_active
             .store(self.tab == Tab::Visualizer, Ordering::Release);
+        self.pool_poller_active
+            .store(self.tab == Tab::Pool, Ordering::Release);
 
         // Main content canvas with generous margins
         let central_frame = egui::Frame::new()
@@ -1632,6 +1690,7 @@ impl eframe::App for ScrupleApp {
                     Tab::Receive => self.tab_receive(ui, &snap, &palette),
                     Tab::Multisig => self.tab_multisig(ui, &palette),
                     Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
+                    Tab::Pool => self.tab_pool(ui, &snap, &palette),
                     Tab::Node => self.tab_node(ui, &snap, &palette),
                 }
             });
@@ -1716,6 +1775,7 @@ fn parse_tab(tab_str: &str) -> Tab {
         "receive" => Tab::Receive,
         "multisig" | "cosign" => Tab::Multisig,
         "visualizer" | "charts" | "richlist" => Tab::Visualizer,
+        "pool" | "pools" | "mining-pool" => Tab::Pool,
         "node" | "blocks" | "peers" => Tab::Node,
         _ => Tab::Overview,
     }
@@ -2554,11 +2614,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_tab_handles_visualizer_aliases() {
+    fn parse_tab_handles_visualizer_and_pool_aliases() {
         assert_eq!(parse_tab("visualizer"), Tab::Visualizer);
         assert_eq!(parse_tab("  VISUALIZER "), Tab::Visualizer);
         assert_eq!(parse_tab("charts"), Tab::Visualizer);
         assert_eq!(parse_tab("richlist"), Tab::Visualizer);
+        assert_eq!(parse_tab("pool"), Tab::Pool);
+        assert_eq!(parse_tab("pools"), Tab::Pool);
         assert_eq!(parse_tab("unknown-tab"), Tab::Overview);
     }
 }

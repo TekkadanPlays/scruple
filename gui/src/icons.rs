@@ -37,6 +37,7 @@ pub enum Icon {
     Snowflake,
     Key,
     ExternalLink,
+    Pool,
 }
 
 /// Paint a crisp 1.5px-stroke vector icon centered inside `rect`.
@@ -311,6 +312,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.48, 0.52), tip], stroke);
             painter.line_segment([p(0.58, 0.16), tip], stroke);
             painter.line_segment([p(0.84, 0.42), tip], stroke);
+        }
+        Icon::Pool => {
+            // Hub node connected to 3 satellite worker nodes
+            let hub = p(0.50, 0.52);
+            let n1 = p(0.50, 0.16);
+            let n2 = p(0.20, 0.78);
+            let n3 = p(0.80, 0.78);
+            painter.line_segment([hub, n1], stroke);
+            painter.line_segment([hub, n2], stroke);
+            painter.line_segment([hub, n3], stroke);
+            painter.circle_filled(hub, (s * 0.12).max(2.0), color);
+            for node in [n1, n2, n3] {
+                painter.circle_filled(node, (s * 0.09).max(1.6), color);
+            }
         }
     }
 }

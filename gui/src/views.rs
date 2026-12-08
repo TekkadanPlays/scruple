@@ -214,6 +214,21 @@ impl ScrupleApp {
                 {
                     self.tab = Tab::Multisig;
                 }
+                let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
+                let solo_dot = if init_dataset && !pool_active {
+                    Some(p.warning)
+                } else if (is_mining && !pool_active) || is_single {
+                    Some(p.success)
+                } else {
+                    None
+                };
+                let pool_dot = if init_dataset && pool_active {
+                    Some(p.warning)
+                } else if is_mining && pool_active {
+                    Some(p.success)
+                } else {
+                    None
+                };
                 if nav_item(
                     ui,
                     p,
@@ -221,11 +236,25 @@ impl ScrupleApp {
                     Icon::Cpu,
                     "Visualizer",
                     None,
-                    mining_dot,
+                    solo_dot,
                 )
                 .clicked()
                 {
                     self.tab = Tab::Visualizer;
+                }
+                let pool_badge = (!self.saved_pools.is_empty()).then(|| self.saved_pools.len().to_string());
+                if nav_item(
+                    ui,
+                    p,
+                    self.tab == Tab::Pool,
+                    Icon::Pool,
+                    "Pool",
+                    pool_badge.as_deref(),
+                    pool_dot,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Pool;
                 }
 
                 let peer_badge = snap.peer_infos.len().to_string();
@@ -563,8 +592,12 @@ impl ScrupleApp {
                 "Derive xsl2: M-of-N vaults and coordinate PartialTx cosigning",
             ),
             Tab::Visualizer => (
-                "Mining & Chain Visualizer",
-                "Live solo-miner odds radar, network hashrate, block cadence, and rich list",
+                "Chain & PoW Visualizer",
+                "60-block LWMA difficulty, network hashrate, solo odds radar, and supply distribution",
+            ),
+            Tab::Pool => (
+                "Mining Pool",
+                "Pool profiles, your connected workers, payout progress, and PPLNS round telemetry",
             ),
             Tab::Node => (
                 "Node & Peers",
@@ -956,13 +989,13 @@ impl ScrupleApp {
 
                     ui.add_space(12.0);
 
-                    // Pool selector & management bar when Pool Mining is selected
+                    // Pool profile selector & clean structured editor when Pool Mining is selected
                     if display_pool_mode {
                         inset_well(ui, p, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                 ui.label(
-                                    RichText::new("POOL PROFILE")
+                                    RichText::new("ACTIVE POOL PROFILE")
                                         .font(FontId::new(10.5, font_semibold()))
                                         .color(p.text_muted),
                                 );
@@ -970,11 +1003,11 @@ impl ScrupleApp {
                                     let selected_label = self
                                         .saved_pools
                                         .get(self.selected_pool_idx)
-                                        .map(|e| format!("{} ({})", e.name, short(&e.url, 16)))
-                                        .unwrap_or_else(|| "No pools added yet".to_string());
+                                        .map(|e| format!("{} — {}", e.name, short(&e.url, 18)))
+                                        .unwrap_or_else(|| "No pools saved yet".to_string());
                                     egui::ComboBox::from_id_salt("pool_selector_combo")
                                         .selected_text(selected_label)
-                                        .width(280.0)
+                                        .width(260.0)
                                         .show_ui(ui, |ui| {
                                             for (idx, entry) in self.saved_pools.iter().enumerate() {
                                                 let lbl = format!(
@@ -992,17 +1025,41 @@ impl ScrupleApp {
                                     if small_pill_button(
                                         ui,
                                         p,
-                                        if self.adding_pool {
+                                        if self.adding_pool && self.editing_pool_idx.is_none() {
                                             "Close Form"
                                         } else {
-                                            "+ Add Pool"
+                                            "+ New Pool"
                                         },
                                         None,
                                         Some(p.accent),
                                     )
                                     .clicked()
                                     {
-                                        self.adding_pool = !self.adding_pool;
+                                        if self.adding_pool && self.editing_pool_idx.is_none() {
+                                            self.cancel_pool_editor();
+                                        } else {
+                                            self.begin_add_pool();
+                                        }
+                                    }
+                                    if !self.saved_pools.is_empty()
+                                        && small_pill_button(
+                                            ui,
+                                            p,
+                                            if self.adding_pool && self.editing_pool_idx.is_some() {
+                                                "Close Edit"
+                                            } else {
+                                                "Edit"
+                                            },
+                                            None,
+                                            None,
+                                        )
+                                        .clicked()
+                                    {
+                                        if self.adding_pool && self.editing_pool_idx.is_some() {
+                                            self.cancel_pool_editor();
+                                        } else {
+                                            self.begin_edit_selected_pool();
+                                        }
                                     }
                                     if !self.saved_pools.is_empty()
                                         && small_pill_button(
@@ -1017,68 +1074,61 @@ impl ScrupleApp {
                                         self.remove_selected_pool();
                                     }
                                 });
-                            });
-
-                            if self.adding_pool && !is_mining && !is_single {
-                                ui.add_space(8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_pool_name)
-                                            .desired_width(140.0)
-                                            .hint_text("Label (e.g. Community Pool)"),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_pool_url)
-                                            .desired_width(250.0)
-                                            .hint_text("wss://pool.example.com/ws"),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_pool_worker)
-                                            .desired_width(100.0)
-                                            .hint_text("worker name"),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.new_pool_addr)
-                                            .desired_width(240.0)
-                                            .hint_text("Optional custom xsl1... address"),
-                                    );
-                                    if action_button(
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if small_pill_button(
                                         ui,
                                         p,
-                                        "Save Pool",
-                                        Some(Icon::Check),
-                                        ButtonTone::Primary,
-                                        true,
-                                        false,
+                                        "Pool Dashboard ->",
+                                        Some(Icon::Pool),
+                                        Some(p.info),
                                     )
                                     .clicked()
                                     {
-                                        self.add_saved_pool();
+                                        self.tab = Tab::Pool;
                                     }
                                 });
+                            });
+
+                            if (self.adding_pool || self.saved_pools.is_empty())
+                                && !is_mining
+                                && !is_single
+                            {
+                                ui.add_space(10.0);
+                                hairline(ui, p);
+                                ui.add_space(10.0);
+                                self.render_pool_profile_editor(ui, snap, p);
                             } else if let Some(entry) =
                                 self.saved_pools.get(self.selected_pool_idx)
                             {
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 let addr_note = if entry.custom_address.trim().is_empty() {
-                                    "wallet default receive address".to_string()
+                                    "Wallet default receive address".to_string()
                                 } else {
                                     short(entry.custom_address.trim(), 14)
                                 };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Endpoint: {} · Worker: {} · Payout: {addr_note}",
-                                        entry.url,
-                                        if entry.worker.is_empty() {
-                                            "desktop"
-                                        } else {
-                                            &entry.worker
-                                        }
-                                    ))
-                                    .font(FontId::new(11.5, FontFamily::Proportional))
-                                    .color(p.text_muted),
-                                );
+                                let worker_disp = if entry.worker.trim().is_empty() {
+                                    "desktop"
+                                } else {
+                                    entry.worker.trim()
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!("URL: {}", entry.url))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("Worker: @{worker_disp}"))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("Payout: {addr_note}"))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    );
+                                });
                             }
                         });
                         ui.add_space(10.0);
