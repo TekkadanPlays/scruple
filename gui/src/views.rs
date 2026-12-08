@@ -35,6 +35,96 @@ use crate::{
     short, AddrFilter, AddrHashLookup, Dialog, ScrupleApp, Tab,
 };
 
+const TABLE_COL_GAP: f32 = 10.0;
+
+pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize) -> String {
+    let max_chars = ((col_w / char_px).floor() as usize).max(min_keep.saturating_mul(2) + 1);
+    if s.len() <= max_chars {
+        s.to_string()
+    } else {
+        let keep = ((max_chars.saturating_sub(1)) / 2).max(min_keep);
+        short(s, keep)
+    }
+}
+
+pub(crate) fn fmt_duration_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3600)
+    }
+}
+
+fn table_header_bar(ui: &mut Ui, p: &Palette, cols: &[(&str, f32, Align)]) {
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = TABLE_COL_GAP;
+                for &(title, width, align) in cols {
+                    let w = width.max(20.0);
+                    let layout = if align == Align::RIGHT {
+                        Layout::right_to_left(Align::Center)
+                    } else {
+                        Layout::left_to_right(Align::Center)
+                    };
+                    ui.allocate_ui_with_layout(Vec2::new(w, 16.0), layout, |ui| {
+                        ui.label(
+                            RichText::new(title.to_uppercase())
+                                .font(FontId::new(10.5, font_semibold()))
+                                .color(p.text_muted),
+                        );
+                    });
+                }
+            });
+        });
+    hairline(ui, p);
+    ui.add_space(4.0);
+}
+
+fn table_zebra_row(
+    ui: &mut Ui,
+    p: &Palette,
+    idx: usize,
+    inner_w: f32,
+    add_cells: impl FnOnce(&mut Ui),
+) {
+    let bg = if idx % 2 == 1 {
+        p.bg_inset
+    } else {
+        Color32::TRANSPARENT
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = TABLE_COL_GAP;
+                add_cells(ui);
+            });
+        });
+}
+
+fn table_cell(ui: &mut Ui, width: f32, align: Align, add: impl FnOnce(&mut Ui)) {
+    let w = width.max(20.0);
+    let layout = if align == Align::RIGHT {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    ui.allocate_ui_with_layout(Vec2::new(w, 26.0), layout, |ui| {
+        ui.set_max_width(w);
+        ui.set_min_height(26.0);
+        add(ui);
+    });
+}
+
 fn history_kind_style(kind: HistoryKind, p: &Palette) -> (Icon, Color32) {
     match kind {
         HistoryKind::Mined => (Icon::Cpu, p.warning),
@@ -1276,6 +1366,27 @@ impl ScrupleApp {
                     if display_pool_mode {
                         let pool_snap = self.miner.pool_snapshot();
                         let active_pay = self.miner.active_payout();
+                        let rest_opt = {
+                            let g = self.pool_poller_state.lock().unwrap();
+                            g.latest.clone()
+                        };
+                        let resolved_pending = pool_snap
+                            .as_ref()
+                            .map(|ps| ps.pending_grains)
+                            .filter(|&v| v > 0)
+                            .or_else(|| {
+                                rest_opt
+                                    .as_ref()
+                                    .and_then(|r| r.miner_account.as_ref())
+                                    .map(|a| a.pending_grains)
+                            })
+                            .unwrap_or(0);
+                        let resolved_min_payout = pool_snap
+                            .as_ref()
+                            .map(|ps| ps.min_payout_grains)
+                            .filter(|&v| v > 0)
+                            .or_else(|| rest_opt.as_ref().map(|r| r.min_payout_grains))
+                            .unwrap_or(0);
                         inset_well(ui, p, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
@@ -1305,7 +1416,7 @@ impl ScrupleApp {
                                         pill_badge(
                                             ui,
                                             p,
-                                            &format!("Pending: {} XSL", fmt_xsl(ps.pending_grains)),
+                                            &format!("Pending: {} {TICKER}", fmt_xsl(resolved_pending)),
                                             p.warning,
                                         );
                                     }
@@ -1332,6 +1443,62 @@ impl ScrupleApp {
                                     }
                                 }
                             });
+                            if has_selected_pool && resolved_min_payout > 0 {
+                                let pct = ((resolved_pending as f64 / resolved_min_payout as f64)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0);
+                                let met = resolved_pending >= resolved_min_payout;
+                                let bar_col = if met { p.success } else { p.warning };
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Min Batch Payout Threshold")
+                                            .font(FontId::new(11.0, font_semibold()))
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {} {TICKER} ({pct:.0}%)",
+                                                fmt_xsl(resolved_pending),
+                                                fmt_xsl(resolved_min_payout)
+                                            ))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(if met { p.success } else { p.accent }),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                progress_bar(ui, p, (pct / 100.0) as f32, bar_col, 5.0);
+                                ui.add_space(4.0);
+                                let note = if met {
+                                    format!(
+                                        "Minimum payout threshold ({} {TICKER}) reached — queued for the pool's next matured batch payout.",
+                                        fmt_xsl(resolved_min_payout)
+                                    )
+                                } else if resolved_pending > 0 {
+                                    let rem = resolved_min_payout.saturating_sub(resolved_pending);
+                                    format!(
+                                        "Below {} {TICKER} minimum payout ({} {TICKER} remaining). Unpaid balances stay credited on the pool and roll over until reached.",
+                                        fmt_xsl(resolved_min_payout),
+                                        fmt_xsl(rem)
+                                    )
+                                } else {
+                                    format!(
+                                        "Minimum batch payout is {} {TICKER} — smaller shares stay credited in Pending and pay out automatically once reached.",
+                                        fmt_xsl(resolved_min_payout)
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(note)
+                                        .font(FontId::new(11.0, FontFamily::Proportional))
+                                        .color(if resolved_pending > 0 && !met {
+                                            p.warning
+                                        } else {
+                                            p.text_muted
+                                        }),
+                                );
+                            }
                             if let Some(pay) = active_pay {
                                 ui.add_space(3.0);
                                 ui.label(
@@ -1843,58 +2010,72 @@ impl ScrupleApp {
         let mut open_tx: Option<ChainTxHistoryRow> = None;
         let mut open_url: Option<String> = None;
         compact_card(ui, p, |ui| {
-            egui::ScrollArea::vertical()
+            let inner_w = (ui.available_width() - 18.0).max(700.0);
+            let c_type = 108.0;
+            let c_status = 108.0;
+            let c_date = 118.0;
+            let c_amt = 132.0;
+            let c_fee = 76.0;
+            let c_block = 134.0;
+            let fixed_sum = c_type + c_status + c_date + c_amt + c_fee + c_block;
+            let gaps = TABLE_COL_GAP * 6.0;
+            let c_txid = (inner_w - fixed_sum - gaps).max(165.0);
+            let row_w = fixed_sum + gaps + c_txid;
+
+            egui::ScrollArea::both()
                 .id_salt("activity_scroll")
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    egui::Grid::new("activity_grid")
-                        .num_columns(7)
-                        .spacing([14.0, 10.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for hdr in [
-                                "Type",
-                                "Status",
-                                "Date",
-                                "Net Amount",
-                                "Fee",
-                                "TxID",
-                                "Block",
-                            ] {
-                                card_eyebrow(ui, p, hdr);
-                            }
-                            ui.end_row();
+                    table_header_bar(
+                        ui,
+                        p,
+                        &[
+                            ("Type", c_type, Align::LEFT),
+                            ("Status", c_status, Align::LEFT),
+                            ("Date", c_date, Align::LEFT),
+                            ("Net Amount", c_amt, Align::LEFT),
+                            ("Fee", c_fee, Align::LEFT),
+                            ("TxID", c_txid, Align::LEFT),
+                            ("Block", c_block, Align::RIGHT),
+                        ],
+                    );
 
-                            for row in rows {
-                                let (icon, kind_col) = history_kind_style(row.kind, p);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 7.0;
-                                    tx_direction_icon(ui, p, icon, kind_col);
-                                    pill_badge(ui, p, row.kind.label(), kind_col);
-                                });
+                    for (idx, row) in rows.into_iter().enumerate() {
+                        table_zebra_row(ui, p, idx, row_w, |ui| {
+                            let (icon, kind_col) = history_kind_style(row.kind, p);
+                            table_cell(ui, c_type, Align::LEFT, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                tx_direction_icon(ui, p, icon, kind_col);
+                                pill_badge(ui, p, row.kind.label(), kind_col);
+                            });
 
-                                let (st_txt, st_col) = if row.confirmed {
-                                    ("Confirmed", p.success)
-                                } else if row.in_mempool {
-                                    ("In Mempool", p.warning)
-                                } else {
-                                    ("Unconfirmed", p.warning)
-                                };
+                            let (st_txt, st_col) = if row.confirmed {
+                                ("Confirmed", p.success)
+                            } else if row.in_mempool {
+                                ("In Mempool", p.warning)
+                            } else {
+                                ("Unconfirmed", p.warning)
+                            };
+                            table_cell(ui, c_status, Align::LEFT, |ui| {
                                 status_pill(ui, p, st_txt, st_col, !row.confirmed);
+                            });
 
+                            table_cell(ui, c_date, Align::LEFT, |ui| {
                                 ui.label(
                                     RichText::new(fmt_time(row.timestamp))
                                         .font(FontId::new(12.0, FontFamily::Monospace))
                                         .color(p.text_secondary),
                                 );
+                            });
 
-                                let amt_col = if row.net_amount > 0 {
-                                    p.success
-                                } else if row.net_amount < 0 {
-                                    p.danger
-                                } else {
-                                    p.text_muted
-                                };
+                            let amt_col = if row.net_amount > 0 {
+                                p.success
+                            } else if row.net_amount < 0 {
+                                p.danger
+                            } else {
+                                p.text_muted
+                            };
+                            table_cell(ui, c_amt, Align::LEFT, |ui| {
                                 scruple_label(
                                     ui,
                                     p,
@@ -1902,7 +2083,9 @@ impl ScrupleApp {
                                     FontId::new(12.5, FontFamily::Monospace),
                                     amt_col,
                                 );
+                            });
 
+                            table_cell(ui, c_fee, Align::LEFT, |ui| {
                                 if row.coinbase && row.fee == 0 {
                                     ui.label(RichText::new("—").color(p.text_muted));
                                 } else {
@@ -1912,81 +2095,75 @@ impl ScrupleApp {
                                             .color(p.text_muted),
                                     );
                                 }
+                            });
 
-                                let tx_url = explorer::tx_url(&row.txid_hex);
-                                let tx_tip = explorer::explorer_tooltip(
-                                    "transaction",
-                                    &tx_url,
-                                    self.network,
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
+                            let tx_url = explorer::tx_url(&row.txid_hex);
+                            let tx_tip =
+                                explorer::explorer_tooltip("transaction", &tx_url, self.network);
+                            let shown_tx =
+                                fit_str_middle(&row.txid_hex, (c_txid - 84.0).max(80.0), 7.3, 8);
+                            table_cell(ui, c_txid, Align::LEFT, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &shown_tx,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &tx_tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(tx_url);
+                                }
+                                if small_pill_button(ui, p, "Details", None, None)
+                                    .on_hover_text("Inspect transaction details in wallet")
+                                    .clicked()
+                                {
+                                    open_tx = Some(row.clone());
+                                }
+                            });
+
+                            table_cell(ui, c_block, Align::RIGHT, |ui| match row.height {
+                                Some(h) => {
+                                    let blk_url = explorer::block_height_url(h);
+                                    let blk_tip = explorer::explorer_tooltip(
+                                        &format!("block #{h}"),
+                                        &blk_url,
+                                        self.network,
+                                    );
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(
+                                        RichText::new(format!("· {} conf", row.confirmations))
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.text_secondary),
+                                    );
                                     if explorer_link(
                                         ui,
                                         p,
-                                        &short(&row.txid_hex, 8),
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        p.text_primary,
-                                        &tx_tip,
+                                        &format!("#{h}"),
+                                        FontId::new(11.5, FontFamily::Monospace),
+                                        p.accent,
+                                        &blk_tip,
                                     )
                                     .clicked()
                                     {
-                                        open_url = Some(tx_url);
-                                    }
-                                    if small_pill_button(ui, p, "Details", None, None)
-                                        .on_hover_text("Inspect transaction details in wallet")
-                                        .clicked()
-                                    {
-                                        open_tx = Some(row.clone());
-                                    }
-                                });
-
-                                match row.height {
-                                    Some(h) => {
-                                        let blk_url = explorer::block_height_url(h);
-                                        let blk_tip = explorer::explorer_tooltip(
-                                            &format!("block #{h}"),
-                                            &blk_url,
-                                            self.network,
-                                        );
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 5.0;
-                                            if explorer_link(
-                                                ui,
-                                                p,
-                                                &format!("#{h}"),
-                                                FontId::new(11.5, FontFamily::Monospace),
-                                                p.accent,
-                                                &blk_tip,
-                                            )
-                                            .clicked()
-                                            {
-                                                open_url = Some(blk_url);
-                                            }
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "· {} conf",
-                                                    row.confirmations
-                                                ))
-                                                .font(FontId::new(11.5, FontFamily::Monospace))
-                                                .color(p.text_secondary),
-                                            );
-                                        });
-                                    }
-                                    None if row.confirmed => {
-                                        ui.label(RichText::new("pruned").color(p.text_muted));
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new("0 conf · mempool")
-                                                .font(FontId::new(11.5, FontFamily::Monospace))
-                                                .color(p.warning),
-                                        );
+                                        open_url = Some(blk_url);
                                     }
                                 }
-                                ui.end_row();
-                            }
+                                None if row.confirmed => {
+                                    ui.label(RichText::new("pruned").color(p.text_muted));
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("0 conf · mempool")
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.warning),
+                                    );
+                                }
+                            });
                         });
+                    }
                 });
         });
 
@@ -2111,43 +2288,68 @@ impl ScrupleApp {
         let mut labels_changed = false;
 
         compact_card(ui, p, |ui| {
-            egui::ScrollArea::vertical()
+            let inner_w = (ui.available_width() - 18.0).max(660.0);
+            let c_idx = 54.0;
+            let c_chain = 80.0;
+            let c_bal = 138.0;
+            let c_state = 68.0;
+            let c_act = 62.0;
+            let fixed_sum = c_idx + c_chain + c_bal + c_state + c_act;
+            let gaps = TABLE_COL_GAP * 6.0;
+            let flex_pool = (inner_w - fixed_sum - gaps).max(310.0);
+            let c_addr = (flex_pool * 0.56).round();
+            let c_label = (flex_pool - c_addr).max(130.0);
+            let row_w = fixed_sum + gaps + c_addr + c_label;
+
+            egui::ScrollArea::both()
                 .id_salt("addresses_scroll")
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    egui::Grid::new("addr_table_grid")
-                        .num_columns(7)
-                        .spacing([12.0, 9.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for hdr in [
-                                "Index", "Chain", "Address", "Label", "Balance", "State", "Actions",
-                            ] {
-                                card_eyebrow(ui, p, hdr);
-                            }
-                            ui.end_row();
+                    table_header_bar(
+                        ui,
+                        p,
+                        &[
+                            ("Index", c_idx, Align::LEFT),
+                            ("Chain", c_chain, Align::LEFT),
+                            ("Address", c_addr, Align::LEFT),
+                            ("Label", c_label, Align::LEFT),
+                            ("Balance", c_bal, Align::LEFT),
+                            ("State", c_state, Align::LEFT),
+                            ("Actions", c_act, Align::RIGHT),
+                        ],
+                    );
 
-                            for (idx, is_chg, address, bal, count, used) in rows {
-                                let idx_str = idx
-                                    .map(|i| format!("#{i}"))
-                                    .unwrap_or_else(|| "legacy".into());
+                    for (row_idx, (idx, is_chg, address, bal, count, used)) in
+                        rows.into_iter().enumerate()
+                    {
+                        table_zebra_row(ui, p, row_idx, row_w, |ui| {
+                            let idx_str = idx
+                                .map(|i| format!("#{i}"))
+                                .unwrap_or_else(|| "legacy".into());
+                            table_cell(ui, c_idx, Align::LEFT, |ui| {
                                 ui.label(
                                     RichText::new(idx_str)
                                         .font(FontId::new(12.0, FontFamily::Monospace))
                                         .color(p.text_muted),
                                 );
+                            });
+                            table_cell(ui, c_chain, Align::LEFT, |ui| {
                                 if is_chg {
                                     pill_badge(ui, p, "Change", p.warning);
                                 } else {
                                     pill_badge(ui, p, "Receive", p.accent);
                                 }
-                                let addr_url = explorer::address_url(&address);
-                                let addr_tip =
-                                    explorer::explorer_tooltip("address", &addr_url, self.network);
+                            });
+                            let addr_url = explorer::address_url(&address);
+                            let addr_tip =
+                                explorer::explorer_tooltip("address", &addr_url, self.network);
+                            let shown_addr =
+                                fit_str_middle(&address, (c_addr - 22.0).max(90.0), 7.3, 10);
+                            table_cell(ui, c_addr, Align::LEFT, |ui| {
                                 if explorer_link(
                                     ui,
                                     p,
-                                    &short(&address, 10),
+                                    &shown_addr,
                                     FontId::new(12.0, FontFamily::Monospace),
                                     p.text_primary,
                                     &addr_tip,
@@ -2156,10 +2358,19 @@ impl ScrupleApp {
                                 {
                                     open_url = Some(addr_url);
                                 }
-                                if self.inline_label_cell(ui, &address, "Add label…", 165.0) {
+                            });
+                            table_cell(ui, c_label, Align::LEFT, |ui| {
+                                if self.inline_label_cell(
+                                    ui,
+                                    &address,
+                                    "Add label…",
+                                    (c_label - 6.0).max(95.0),
+                                ) {
                                     labels_changed = true;
                                 }
-                                let bal_col = if bal > 0 { p.success } else { p.text_muted };
+                            });
+                            let bal_col = if bal > 0 { p.success } else { p.text_muted };
+                            table_cell(ui, c_bal, Align::LEFT, |ui| {
                                 scruple_label(
                                     ui,
                                     p,
@@ -2167,38 +2378,39 @@ impl ScrupleApp {
                                     FontId::new(12.0, FontFamily::Monospace),
                                     bal_col,
                                 );
+                            });
+                            table_cell(ui, c_state, Align::LEFT, |ui| {
                                 pill_badge(
                                     ui,
                                     p,
                                     if used { "Used" } else { "Fresh" },
                                     if used { p.text_muted } else { p.success },
                                 );
-                                let is_copied = self.was_just_copied(&address);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    if icon_button(
-                                        ui,
-                                        p,
-                                        if is_copied { Icon::Check } else { Icon::Copy },
-                                        26.0,
-                                        if is_copied {
-                                            "Copied!"
-                                        } else {
-                                            "Copy full address"
-                                        },
-                                    )
-                                    .clicked()
-                                    {
-                                        copied = Some(address.clone());
-                                    }
-                                    if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked()
-                                    {
-                                        qr_for = Some(address.clone());
-                                    }
-                                });
-                                ui.end_row();
-                            }
+                            });
+                            let is_copied = self.was_just_copied(&address);
+                            table_cell(ui, c_act, Align::RIGHT, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked() {
+                                    qr_for = Some(address.clone());
+                                }
+                                if icon_button(
+                                    ui,
+                                    p,
+                                    if is_copied { Icon::Check } else { Icon::Copy },
+                                    26.0,
+                                    if is_copied {
+                                        "Copied!"
+                                    } else {
+                                        "Copy full address"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    copied = Some(address.clone());
+                                }
+                            });
                         });
+                    }
                 });
         });
 
@@ -2387,30 +2599,47 @@ impl ScrupleApp {
         let mut open_url: Option<String> = None;
 
         compact_card(ui, p, |ui| {
-            egui::ScrollArea::vertical()
+            let inner_w = (ui.available_width() - 18.0).max(700.0);
+            let c_chk = 26.0;
+            let c_op = 92.0;
+            let c_amt = 136.0;
+            let c_st = 152.0;
+            let c_ctrl = 94.0;
+            let fixed_sum = c_chk + c_op + c_amt + c_st + c_ctrl;
+            let gaps = TABLE_COL_GAP * 6.0;
+            let flex_pool = (inner_w - fixed_sum - gaps).max(290.0);
+            let c_label = (flex_pool * 0.42).round();
+            let c_addr = (flex_pool - c_label).max(165.0);
+            let row_w = fixed_sum + gaps + c_label + c_addr;
+
+            egui::ScrollArea::both()
                 .id_salt("coins_scroll")
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    egui::Grid::new("coins_grid")
-                        .num_columns(7)
-                        .spacing([12.0, 9.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for hdr in [
-                                "", "Outpoint", "Label", "Address", "Amount", "Status", "Control",
-                            ] {
-                                card_eyebrow(ui, p, hdr);
-                            }
-                            ui.end_row();
+                    table_header_bar(
+                        ui,
+                        p,
+                        &[
+                            ("", c_chk, Align::LEFT),
+                            ("Outpoint", c_op, Align::LEFT),
+                            ("Label", c_label, Align::LEFT),
+                            ("Address", c_addr, Align::LEFT),
+                            ("Amount", c_amt, Align::LEFT),
+                            ("Status", c_st, Align::LEFT),
+                            ("Control", c_ctrl, Align::RIGHT),
+                        ],
+                    );
 
-                            for s in &sorted {
-                                let op = s.outpoint;
-                                let key = outpoint_key(&op);
-                                let frozen = frozen_set.contains(&op);
-                                let pending = pending_spent.contains(&op);
-                                let selectable = s.mature && !pending && !frozen;
-                                let mut sel = !frozen && self.view.selected_coins.contains(&op);
+                    for (idx, s) in sorted.iter().enumerate() {
+                        let op = s.outpoint;
+                        let key = outpoint_key(&op);
+                        let frozen = frozen_set.contains(&op);
+                        let pending = pending_spent.contains(&op);
+                        let selectable = s.mature && !pending && !frozen;
+                        let mut sel = !frozen && self.view.selected_coins.contains(&op);
 
+                        table_zebra_row(ui, p, idx, row_w, |ui| {
+                            table_cell(ui, c_chk, Align::LEFT, |ui| {
                                 let resp = ui
                                     .add_enabled(selectable, egui::Checkbox::without_text(&mut sel))
                                     .on_hover_text(if frozen {
@@ -2429,13 +2658,15 @@ impl ScrupleApp {
                                         self.view.selected_coins.remove(&op);
                                     }
                                 }
+                            });
 
-                                let blk_url = explorer::block_height_url(op.height);
-                                let blk_tip = explorer::explorer_tooltip(
-                                    &format!("block #{}", op.height),
-                                    &blk_url,
-                                    self.network,
-                                );
+                            let blk_url = explorer::block_height_url(op.height);
+                            let blk_tip = explorer::explorer_tooltip(
+                                &format!("block #{}", op.height),
+                                &blk_url,
+                                self.network,
+                            );
+                            table_cell(ui, c_op, Align::LEFT, |ui| {
                                 if explorer_link(
                                     ui,
                                     p,
@@ -2448,23 +2679,34 @@ impl ScrupleApp {
                                 {
                                     open_url = Some(blk_url);
                                 }
+                            });
 
-                                if self.inline_label_cell(ui, &key, "Label UTXO…", 155.0) {
+                            table_cell(ui, c_label, Align::LEFT, |ui| {
+                                if self.inline_label_cell(
+                                    ui,
+                                    &key,
+                                    "Label UTXO…",
+                                    (c_label - 6.0).max(90.0),
+                                ) {
                                     wallet_mutated = true;
                                     status_msg = Some(format!("Updated label for {key}"));
                                 }
+                            });
 
-                                let addr_str = format_address(
-                                    s.utxo.output.addr_version,
-                                    &s.utxo.output.addr_hash,
-                                );
-                                let addr_url = explorer::address_url(&addr_str);
-                                let addr_tip =
-                                    explorer::explorer_tooltip("address", &addr_url, self.network);
+                            let addr_str = format_address(
+                                s.utxo.output.addr_version,
+                                &s.utxo.output.addr_hash,
+                            );
+                            let addr_url = explorer::address_url(&addr_str);
+                            let addr_tip =
+                                explorer::explorer_tooltip("address", &addr_url, self.network);
+                            let shown_addr =
+                                fit_str_middle(&addr_str, (c_addr - 22.0).max(85.0), 7.3, 8);
+                            table_cell(ui, c_addr, Align::LEFT, |ui| {
                                 if explorer_link(
                                     ui,
                                     p,
-                                    &short(&addr_str, 8),
+                                    &shown_addr,
                                     FontId::new(12.0, FontFamily::Monospace),
                                     if frozen {
                                         p.text_muted
@@ -2477,16 +2719,18 @@ impl ScrupleApp {
                                 {
                                     open_url = Some(addr_url);
                                 }
+                            });
 
-                                let amt_col = if frozen {
-                                    p.cyan
-                                } else if !s.mature {
-                                    p.warning
-                                } else if pending {
-                                    p.info
-                                } else {
-                                    p.success
-                                };
+                            let amt_col = if frozen {
+                                p.cyan
+                            } else if !s.mature {
+                                p.warning
+                            } else if pending {
+                                p.info
+                            } else {
+                                p.success
+                            };
+                            table_cell(ui, c_amt, Align::LEFT, |ui| {
                                 scruple_label(
                                     ui,
                                     p,
@@ -2494,27 +2738,29 @@ impl ScrupleApp {
                                     FontId::new(12.5, FontFamily::Monospace),
                                     amt_col,
                                 );
+                            });
 
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    if frozen {
-                                        pill_badge(ui, p, "Frozen", p.cyan);
-                                    }
-                                    if s.utxo.is_coinbase {
-                                        pill_badge(ui, p, "Coinbase", p.text_secondary);
-                                    }
-                                    if !s.mature {
-                                        pill_badge(ui, p, "Immature", p.warning);
-                                    }
-                                    if pending {
-                                        pill_badge(ui, p, "Pending", p.info);
-                                    }
-                                    if !frozen && s.mature && !pending && !s.utxo.is_coinbase {
-                                        pill_badge(ui, p, "Spendable", p.success);
-                                    }
-                                });
+                            table_cell(ui, c_st, Align::LEFT, |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if frozen {
+                                    pill_badge(ui, p, "Frozen", p.cyan);
+                                }
+                                if s.utxo.is_coinbase {
+                                    pill_badge(ui, p, "Coinbase", p.text_secondary);
+                                }
+                                if !s.mature {
+                                    pill_badge(ui, p, "Immature", p.warning);
+                                }
+                                if pending {
+                                    pill_badge(ui, p, "Pending", p.info);
+                                }
+                                if !frozen && s.mature && !pending && !s.utxo.is_coinbase {
+                                    pill_badge(ui, p, "Spendable", p.success);
+                                }
+                            });
 
-                                let freeze_lbl = if frozen { "Unfreeze" } else { "Freeze" };
+                            let freeze_lbl = if frozen { "Unfreeze" } else { "Freeze" };
+                            table_cell(ui, c_ctrl, Align::RIGHT, |ui| {
                                 if small_pill_button(
                                     ui,
                                     p,
@@ -2539,9 +2785,9 @@ impl ScrupleApp {
                                     }
                                     wallet_mutated = true;
                                 }
-                                ui.end_row();
-                            }
+                            });
                         });
+                    }
                 });
         });
 
@@ -3258,91 +3504,145 @@ impl ScrupleApp {
                     });
                     ui.add_space(10.0);
 
-                    egui::Grid::new("recv_recent_grid")
-                        .num_columns(6)
-                        .spacing([12.0, 8.0])
-                        .striped(true)
+                    let inner_w = (ui.available_width() - 18.0).max(620.0);
+                    let c_idx = 54.0;
+                    let c_chain = 80.0;
+                    let c_bal = 132.0;
+                    let c_act = 62.0;
+                    let fixed_sum = c_idx + c_chain + c_bal + c_act;
+                    let gaps = TABLE_COL_GAP * 5.0;
+                    let flex_pool = (inner_w - fixed_sum - gaps).max(290.0);
+                    let c_addr = (flex_pool * 0.58).round();
+                    let c_label = (flex_pool - c_addr).max(120.0);
+                    let row_w = fixed_sum + gaps + c_addr + c_label;
+
+                    egui::ScrollArea::horizontal()
+                        .id_salt("recv_recent_hscroll")
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for hdr in ["Index", "Chain", "Address", "Label", "Balance", "Actions"] {
-                                card_eyebrow(ui, p, hdr);
-                            }
-                            ui.end_row();
-                            for k in keys_and_labels
+                            table_header_bar(
+                                ui,
+                                p,
+                                &[
+                                    ("Index", c_idx, Align::LEFT),
+                                    ("Chain", c_chain, Align::LEFT),
+                                    ("Address", c_addr, Align::LEFT),
+                                    ("Label", c_label, Align::LEFT),
+                                    ("Balance", c_bal, Align::LEFT),
+                                    ("Actions", c_act, Align::RIGHT),
+                                ],
+                            );
+
+                            for (row_idx, k) in keys_and_labels
                                 .0
                                 .iter()
                                 .filter(|k| self.view.recv_show_change || !k.is_change())
                                 .rev()
                                 .take(15)
+                                .enumerate()
                             {
                                 let (bal, _) = addr_stats
                                     .get(&k.addr_hash_or_zero())
                                     .copied()
                                     .unwrap_or((0, 0));
-                                ui.label(
-                                    RichText::new(
-                                        k.index
-                                            .map(|i| format!("#{i}"))
-                                            .unwrap_or_else(|| "legacy".into()),
-                                    )
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(p.text_muted),
-                                );
-                                if k.is_change() {
-                                    pill_badge(ui, p, "Change", p.warning);
-                                } else {
-                                    pill_badge(ui, p, "Receive", p.accent);
-                                }
-                                let row_url = explorer::address_url(&k.address);
-                                let row_tip =
-                                    explorer::explorer_tooltip("address", &row_url, self.network);
-                                if explorer_link(
-                                    ui,
-                                    p,
-                                    &short(&k.address, 12),
-                                    FontId::new(12.0, FontFamily::Monospace),
-                                    p.text_primary,
-                                    &row_tip,
-                                )
-                                .clicked()
-                                {
-                                    open_url = Some(row_url);
-                                }
-                                ui.label(
-                                    RichText::new(
-                                        keys_and_labels
-                                            .1
-                                            .get(&k.address)
-                                            .map(String::as_str)
-                                            .unwrap_or("—"),
-                                    )
-                                    .color(p.text_secondary),
-                                );
-                                scruple_label(
-                                    ui,
-                                    p,
-                                    &format!("{SYMBOL} {}", fmt_xsl(bal)),
-                                    FontId::new(12.0, FontFamily::Monospace),
-                                    if bal > 0 { p.success } else { p.text_muted },
-                                );
-                                let is_copied = self.was_just_copied(&k.address);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    if icon_button(
-                                        ui,
-                                        p,
-                                        if is_copied { Icon::Check } else { Icon::Copy },
-                                        26.0,
-                                        if is_copied { "Copied!" } else { "Copy address" },
-                                    )
-                                    .clicked()
-                                    {
-                                        copied = Some(k.address.clone());
-                                    }
-                                    if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked() {
-                                        qr_for = Some(k.address.clone());
-                                    }
+                                table_zebra_row(ui, p, row_idx, row_w, |ui| {
+                                    table_cell(ui, c_idx, Align::LEFT, |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                k.index
+                                                    .map(|i| format!("#{i}"))
+                                                    .unwrap_or_else(|| "legacy".into()),
+                                            )
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                        );
+                                    });
+                                    table_cell(ui, c_chain, Align::LEFT, |ui| {
+                                        if k.is_change() {
+                                            pill_badge(ui, p, "Change", p.warning);
+                                        } else {
+                                            pill_badge(ui, p, "Receive", p.accent);
+                                        }
+                                    });
+                                    let row_url = explorer::address_url(&k.address);
+                                    let row_tip = explorer::explorer_tooltip(
+                                        "address",
+                                        &row_url,
+                                        self.network,
+                                    );
+                                    let shown_addr = fit_str_middle(
+                                        &k.address,
+                                        (c_addr - 22.0).max(95.0),
+                                        7.3,
+                                        10,
+                                    );
+                                    table_cell(ui, c_addr, Align::LEFT, |ui| {
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &shown_addr,
+                                            FontId::new(12.0, FontFamily::Monospace),
+                                            p.text_primary,
+                                            &row_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(row_url);
+                                        }
+                                    });
+                                    let lbl_txt = keys_and_labels
+                                        .1
+                                        .get(&k.address)
+                                        .map(String::as_str)
+                                        .unwrap_or("—");
+                                    table_cell(ui, c_label, Align::LEFT, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(lbl_txt).color(
+                                                    if lbl_txt == "—" {
+                                                        p.text_muted
+                                                    } else {
+                                                        p.text_secondary
+                                                    },
+                                                ),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    table_cell(ui, c_bal, Align::LEFT, |ui| {
+                                        scruple_label(
+                                            ui,
+                                            p,
+                                            &format!("{SYMBOL} {}", fmt_xsl(bal)),
+                                            FontId::new(12.0, FontFamily::Monospace),
+                                            if bal > 0 { p.success } else { p.text_muted },
+                                        );
+                                    });
+                                    let is_copied = self.was_just_copied(&k.address);
+                                    table_cell(ui, c_act, Align::RIGHT, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code")
+                                            .clicked()
+                                        {
+                                            qr_for = Some(k.address.clone());
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            if is_copied { Icon::Check } else { Icon::Copy },
+                                            26.0,
+                                            if is_copied {
+                                                "Copied!"
+                                            } else {
+                                                "Copy address"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            copied = Some(k.address.clone());
+                                        }
+                                    });
                                 });
-                                ui.end_row();
                             }
                         });
                 });
@@ -4349,92 +4649,453 @@ impl ScrupleApp {
                             );
                         });
                     } else {
-                        egui::Grid::new("peers_tbl")
-                            .striped(true)
-                            .spacing([14.0, 8.0])
+                        let inner_w = (ui.available_width() - 18.0).max(640.0);
+                        let c_dir = 72.0;
+                        let c_height = 84.0;
+                        let c_rtt = 74.0;
+                        let c_uptime = 80.0;
+                        let c_score = 78.0;
+                        let c_act = 96.0;
+                        let fixed_sum = c_dir + c_height + c_rtt + c_uptime + c_score + c_act;
+                        let gaps = TABLE_COL_GAP * 6.0;
+                        let c_peer = (inner_w - fixed_sum - gaps).max(165.0);
+                        let row_w = fixed_sum + gaps + c_peer;
+
+                        egui::ScrollArea::horizontal()
+                            .id_salt("peers_hscroll")
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for hdr in ["Peer", "Direction", "Height", "RTT", "Uptime", "Score", "Action"] {
-                                    card_eyebrow(ui, p, hdr);
-                                }
-                                ui.end_row();
-                                for peer in &snap.peer_infos {
-                                    let label = peer.advertised_addr.as_deref().unwrap_or(&peer.addr);
-                                    ui.label(
-                                        RichText::new(label)
-                                            .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .color(p.text_primary),
-                                    );
-                                    match peer.direction {
-                                        PeerDirection::Outbound => pill_badge(ui, p, "OUT", p.info),
-                                        PeerDirection::Inbound => pill_badge(ui, p, "IN", p.accent),
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("#{}", peer.best_height))
-                                            .font(FontId::new(12.0, FontFamily::Monospace)),
-                                    );
-                                    let rtt_str = peer
-                                        .rtt_ms
-                                        .map(|ms| format!("{ms} ms"))
-                                        .unwrap_or_else(|| "—".into());
-                                    ui.label(
-                                        RichText::new(rtt_str)
-                                            .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .color(p.text_secondary),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{}s", peer.connected_secs))
-                                            .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .color(p.text_muted),
-                                    );
-                                    let score_col = if peer.misbehavior_score >= 50 {
-                                        p.warning
-                                    } else {
-                                        p.success
-                                    };
-                                    pill_badge(
-                                        ui,
-                                        p,
-                                        &format!("{}/100", peer.misbehavior_score),
-                                        score_col,
-                                    );
-                                    if small_pill_button(ui, p, "Sync Now", Some(Icon::Refresh), None)
-                                        .clicked()
-                                    {
-                                        let ctx = Arc::clone(&self.ctx);
-                                        let target = label.to_string();
-                                        thread::spawn(move || ctx.sync_from_peer(&target));
-                                        self.set_ok(format!("Syncing headers/blocks with {label}…"));
-                                    }
-                                    ui.end_row();
+                                table_header_bar(
+                                    ui,
+                                    p,
+                                    &[
+                                        ("Peer Endpoint", c_peer, Align::LEFT),
+                                        ("Direction", c_dir, Align::LEFT),
+                                        ("Height", c_height, Align::LEFT),
+                                        ("RTT", c_rtt, Align::LEFT),
+                                        ("Uptime", c_uptime, Align::LEFT),
+                                        ("Score", c_score, Align::LEFT),
+                                        ("Action", c_act, Align::RIGHT),
+                                    ],
+                                );
+                                for (idx, peer) in snap.peer_infos.iter().enumerate() {
+                                    let label =
+                                        peer.advertised_addr.as_deref().unwrap_or(&peer.addr);
+                                    table_zebra_row(ui, p, idx, row_w, |ui| {
+                                        table_cell(ui, c_peer, Align::LEFT, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            status_dot(ui, p.success, false);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(label)
+                                                        .font(FontId::new(
+                                                            12.0,
+                                                            FontFamily::Monospace,
+                                                        ))
+                                                        .color(p.text_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                        table_cell(ui, c_dir, Align::LEFT, |ui| {
+                                            match peer.direction {
+                                                PeerDirection::Outbound => {
+                                                    pill_badge(ui, p, "OUT", p.info)
+                                                }
+                                                PeerDirection::Inbound => {
+                                                    pill_badge(ui, p, "IN", p.accent)
+                                                }
+                                            }
+                                        });
+                                        table_cell(ui, c_height, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("#{}", peer.best_height))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_primary),
+                                            );
+                                        });
+                                        let rtt_str = peer
+                                            .rtt_ms
+                                            .map(|ms| format!("{ms} ms"))
+                                            .unwrap_or_else(|| "—".into());
+                                        table_cell(ui, c_rtt, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(rtt_str)
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        table_cell(ui, c_uptime, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(fmt_duration_compact(
+                                                    peer.connected_secs,
+                                                ))
+                                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                                .color(p.text_muted),
+                                            );
+                                        });
+                                        let score_col = if peer.misbehavior_score >= 50 {
+                                            p.warning
+                                        } else {
+                                            p.success
+                                        };
+                                        table_cell(ui, c_score, Align::LEFT, |ui| {
+                                            pill_badge(
+                                                ui,
+                                                p,
+                                                &format!("{}/100", peer.misbehavior_score),
+                                                score_col,
+                                            );
+                                        });
+                                        table_cell(ui, c_act, Align::RIGHT, |ui| {
+                                            if small_pill_button(
+                                                ui,
+                                                p,
+                                                "Sync Now",
+                                                Some(Icon::Refresh),
+                                                None,
+                                            )
+                                            .clicked()
+                                            {
+                                                let ctx = Arc::clone(&self.ctx);
+                                                let target = label.to_string();
+                                                thread::spawn(move || ctx.sync_from_peer(&target));
+                                                self.set_ok(format!(
+                                                    "Syncing headers/blocks with {label}…"
+                                                ));
+                                            }
+                                        });
+                                    });
                                 }
                             });
                     }
 
                     if !snap.known_peers.is_empty() {
-                        section_heading(ui, p, &format!("Known Peer Book ({})", snap.known_peers.len()));
+                        let active_by_addr: HashMap<String, (u64, Option<u64>)> = snap
+                            .peer_infos
+                            .iter()
+                            .flat_map(|info| {
+                                let tel = (info.best_height, info.rtt_ms);
+                                let mut keys = vec![(info.addr.clone(), tel)];
+                                if let Some(ref adv) = info.advertised_addr {
+                                    keys.push((adv.clone(), tel));
+                                }
+                                keys
+                            })
+                            .collect();
+
+                        let active_book_count = snap
+                            .known_peers
+                            .iter()
+                            .filter(|kp| active_by_addr.contains_key(kp.as_str()))
+                            .count();
+                        let disconnected_peers: Vec<String> = snap
+                            .known_peers
+                            .iter()
+                            .filter(|kp| !active_by_addr.contains_key(kp.as_str()))
+                            .cloned()
+                            .collect();
+
+                        let q = self.peer_book_query.trim().to_lowercase();
+                        let mut filtered_book: Vec<(String, Option<(u64, Option<u64>)>)> = snap
+                            .known_peers
+                            .iter()
+                            .filter(|kp| q.is_empty() || kp.to_lowercase().contains(&q))
+                            .map(|kp| {
+                                let tel = active_by_addr.get(kp.as_str()).copied();
+                                (kp.clone(), tel)
+                            })
+                            .collect();
+                        filtered_book.sort_by(|a, b| {
+                            b.1.is_some()
+                                .cmp(&a.1.is_some())
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+
+                        ui.add_space(14.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                            for kp in &snap.known_peers {
-                                pill_badge(ui, p, kp, p.text_secondary);
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            card_eyebrow(ui, p, "Known Peer Book");
+                            pill_badge(
+                                ui,
+                                p,
+                                &format!("{active_book_count} connected"),
+                                if active_book_count > 0 {
+                                    p.success
+                                } else {
+                                    p.text_muted
+                                },
+                            );
+                            pill_badge(
+                                ui,
+                                p,
+                                &format!("{} saved", snap.known_peers.len()),
+                                p.text_secondary,
+                            );
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                search_input(
+                                    ui,
+                                    p,
+                                    &mut self.peer_book_query,
+                                    "Filter known peers…",
+                                    210.0,
+                                );
+                                if !disconnected_peers.is_empty()
+                                    && small_pill_button(
+                                        ui,
+                                        p,
+                                        "Reconnect Saved",
+                                        Some(Icon::Refresh),
+                                        Some(p.accent),
+                                    )
+                                    .on_hover_text("Dial disconnected peers from the saved address book")
+                                    .clicked()
+                                {
+                                    let mut attempted = 0usize;
+                                    let mut last_err = None;
+                                    for kp in disconnected_peers.iter().take(8) {
+                                        match self.ctx.add_peer(kp) {
+                                            Ok(()) => attempted += 1,
+                                            Err(e) => last_err = Some(e),
+                                        }
+                                    }
+                                    if attempted > 0 {
+                                        self.set_ok(format!(
+                                            "Dialing {attempted} saved peer(s)…"
+                                        ));
+                                    } else if let Some(err) = last_err {
+                                        self.set_err(err);
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        let mut book_copied: Option<String> = None;
+                        inset_well(ui, p, |ui| {
+                            if filtered_book.is_empty() {
+                                ui.label(
+                                    RichText::new("No saved peers match your filter.")
+                                        .font(FontId::new(12.0, FontFamily::Proportional))
+                                        .color(p.text_muted),
+                                );
+                            } else {
+                                let book_w = (ui.available_width() - 18.0).max(520.0);
+                                let c_st = 112.0;
+                                let c_tel = 154.0;
+                                let c_act = 132.0;
+                                let fixed_sum = c_st + c_tel + c_act;
+                                let gaps = TABLE_COL_GAP * 3.0;
+                                let c_ep = (book_w - fixed_sum - gaps).max(165.0);
+                                let row_w = fixed_sum + gaps + c_ep;
+
+                                egui::ScrollArea::both()
+                                    .id_salt("known_peer_book_scroll")
+                                    .max_height(240.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        table_header_bar(
+                                            ui,
+                                            p,
+                                            &[
+                                                ("Peer Address", c_ep, Align::LEFT),
+                                                ("Status", c_st, Align::LEFT),
+                                                ("Telemetry", c_tel, Align::LEFT),
+                                                ("Actions", c_act, Align::RIGHT),
+                                            ],
+                                        );
+                                        for (idx, (kp, tel)) in filtered_book.iter().enumerate() {
+                                            let is_active = tel.is_some();
+                                            let is_copied = self.was_just_copied(kp);
+                                            table_zebra_row(ui, p, idx, row_w, |ui| {
+                                                table_cell(ui, c_ep, Align::LEFT, |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                                    status_dot(
+                                                        ui,
+                                                        if is_active {
+                                                            p.success
+                                                        } else {
+                                                            p.text_muted
+                                                        },
+                                                        false,
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(kp)
+                                                                .font(FontId::new(
+                                                                    12.0,
+                                                                    FontFamily::Monospace,
+                                                                ))
+                                                                .color(if is_active {
+                                                                    p.text_primary
+                                                                } else {
+                                                                    p.text_secondary
+                                                                }),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                                table_cell(ui, c_st, Align::LEFT, |ui| {
+                                                    if is_active {
+                                                        status_pill(
+                                                            ui,
+                                                            p,
+                                                            "Connected",
+                                                            p.success,
+                                                            false,
+                                                        );
+                                                    } else {
+                                                        pill_badge(ui, p, "Saved", p.text_muted);
+                                                    }
+                                                });
+                                                table_cell(ui, c_tel, Align::LEFT, |ui| {
+                                                    if let Some((bh, rtt_ms)) = tel {
+                                                        let rtt_txt = rtt_ms
+                                                            .map(|ms| format!("{ms} ms"))
+                                                            .unwrap_or_else(|| "—".into());
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "#{bh} · {rtt_txt}"
+                                                            ))
+                                                            .font(FontId::new(
+                                                                12.0,
+                                                                FontFamily::Monospace,
+                                                            ))
+                                                            .color(p.text_secondary),
+                                                        );
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("Idle · ready to dial")
+                                                                .font(FontId::new(
+                                                                    11.5,
+                                                                    FontFamily::Proportional,
+                                                                ))
+                                                                .color(p.text_muted),
+                                                        );
+                                                    }
+                                                });
+                                                table_cell(ui, c_act, Align::RIGHT, |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if is_active {
+                                                        if small_pill_button(
+                                                            ui,
+                                                            p,
+                                                            "Sync",
+                                                            Some(Icon::Refresh),
+                                                            None,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            let ctx = Arc::clone(&self.ctx);
+                                                            let target = kp.clone();
+                                                            thread::spawn(move || {
+                                                                ctx.sync_from_peer(&target)
+                                                            });
+                                                            self.set_ok(format!(
+                                                                "Syncing with {kp}…"
+                                                            ));
+                                                        }
+                                                    } else if small_pill_button(
+                                                        ui,
+                                                        p,
+                                                        "Connect",
+                                                        Some(Icon::Plus),
+                                                        Some(p.accent),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        match self.ctx.add_peer(kp) {
+                                                            Ok(()) => self.set_ok(format!(
+                                                                "Connecting to {kp}…"
+                                                            )),
+                                                            Err(e) => self.set_err(e),
+                                                        }
+                                                    }
+                                                    if icon_button(
+                                                        ui,
+                                                        p,
+                                                        if is_copied {
+                                                            Icon::Check
+                                                        } else {
+                                                            Icon::Copy
+                                                        },
+                                                        25.0,
+                                                        if is_copied {
+                                                            "Copied!"
+                                                        } else {
+                                                            "Copy peer address"
+                                                        },
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        book_copied = Some(kp.clone());
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
                             }
                         });
+                        if let Some(addr) = book_copied {
+                            ui.ctx().copy_text(addr.clone());
+                            self.mark_copied(&addr);
+                            self.set_ok(format!("Copied peer address {addr}."));
+                        }
                     }
 
                     if !snap.ban_list.is_empty() {
                         section_heading(ui, p, &format!("Banned IPs ({})", snap.ban_list.len()));
-                        egui::Grid::new("ban_tbl")
-                            .striped(true)
-                            .spacing([14.0, 7.0])
-                            .show(ui, |ui| {
-                                for hdr in ["IP", "Score", "Remaining", "Reason", "Action"] {
-                                    card_eyebrow(ui, p, hdr);
-                                }
-                                ui.end_row();
-                                for b in &snap.ban_list {
-                                    ui.monospace(&b.ip);
-                                    ui.label(b.score.to_string());
-                                    ui.label(format!("{}s", b.remaining_secs));
-                                    ui.label(&b.reason);
+                        let inner_w = (ui.available_width() - 18.0).max(540.0);
+                        let c_ip = 140.0;
+                        let c_score = 68.0;
+                        let c_rem = 86.0;
+                        let c_act = 82.0;
+                        let fixed_sum = c_ip + c_score + c_rem + c_act;
+                        let gaps = TABLE_COL_GAP * 4.0;
+                        let c_reason = (inner_w - fixed_sum - gaps).max(140.0);
+                        let row_w = fixed_sum + gaps + c_reason;
+
+                        table_header_bar(
+                            ui,
+                            p,
+                            &[
+                                ("IP", c_ip, Align::LEFT),
+                                ("Score", c_score, Align::LEFT),
+                                ("Remaining", c_rem, Align::LEFT),
+                                ("Reason", c_reason, Align::LEFT),
+                                ("Action", c_act, Align::RIGHT),
+                            ],
+                        );
+                        for (idx, b) in snap.ban_list.iter().enumerate() {
+                            table_zebra_row(ui, p, idx, row_w, |ui| {
+                                table_cell(ui, c_ip, Align::LEFT, |ui| {
+                                    ui.label(
+                                        RichText::new(&b.ip)
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.text_primary),
+                                    );
+                                });
+                                table_cell(ui, c_score, Align::LEFT, |ui| {
+                                    pill_badge(ui, p, &b.score.to_string(), p.warning);
+                                });
+                                table_cell(ui, c_rem, Align::LEFT, |ui| {
+                                    ui.label(
+                                        RichText::new(fmt_duration_compact(b.remaining_secs))
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                                table_cell(ui, c_reason, Align::LEFT, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&b.reason).color(p.text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                table_cell(ui, c_act, Align::RIGHT, |ui| {
                                     if small_pill_button(ui, p, "Unban", None, Some(p.danger))
                                         .clicked()
                                     {
@@ -4443,9 +5104,9 @@ impl ScrupleApp {
                                             self.set_ok(format!("Unbanned {}", b.ip));
                                         }
                                     }
-                                    ui.end_row();
-                                }
+                                });
                             });
+                        }
                     }
                 });
 
@@ -4454,58 +5115,113 @@ impl ScrupleApp {
                 card(ui, p, |ui| {
                     card_eyebrow(ui, p, "Recent Blocks");
                     ui.add_space(8.0);
-                    egui::Grid::new("recent_blocks_tbl")
-                        .striped(true)
-                        .spacing([14.0, 7.0])
-                        .show(ui, |ui| {
-                            for hdr in ["Height", "Block Hash", "Txs", "Size", "Timestamp"] {
-                                card_eyebrow(ui, p, hdr);
-                            }
-                            ui.end_row();
-                            for (h, hash, txs, bytes, ts) in &snap.recent_blocks {
-                                let h_url = explorer::block_height_url(*h);
-                                let h_tip = explorer::explorer_tooltip(
-                                    &format!("block #{h}"),
-                                    &h_url,
-                                    self.network,
-                                );
-                                if explorer_link(
+                    if snap.recent_blocks.is_empty() {
+                        ui.label(
+                            RichText::new("No blocks recorded yet.")
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        let inner_w = (ui.available_width() - 18.0).max(580.0);
+                        let c_h = 88.0;
+                        let c_txs = 60.0;
+                        let c_size = 92.0;
+                        let c_ts = 134.0;
+                        let fixed_sum = c_h + c_txs + c_size + c_ts;
+                        let gaps = TABLE_COL_GAP * 4.0;
+                        let c_hash = (inner_w - fixed_sum - gaps).max(200.0);
+                        let row_w = fixed_sum + gaps + c_hash;
+
+                        egui::ScrollArea::horizontal()
+                            .id_salt("recent_blocks_hscroll")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                table_header_bar(
                                     ui,
                                     p,
-                                    &format!("#{h}"),
-                                    FontId::new(12.0, FontFamily::Monospace),
-                                    p.accent,
-                                    &h_tip,
-                                )
-                                .clicked()
-                                {
-                                    open_url = Some(h_url);
-                                }
-                                let hash_url = explorer::block_hash_url(hash);
-                                let hash_tip =
-                                    explorer::explorer_tooltip("block", &hash_url, self.network);
-                                if explorer_link(
-                                    ui,
-                                    p,
-                                    &hash[..hash.len().min(30)],
-                                    FontId::new(12.0, FontFamily::Monospace),
-                                    p.text_primary,
-                                    &hash_tip,
-                                )
-                                .clicked()
-                                {
-                                    open_url = Some(hash_url);
-                                }
-                                ui.label(txs.to_string());
-                                ui.label(format!("{bytes} B"));
-                                ui.label(
-                                    RichText::new(fmt_time(*ts))
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(p.text_secondary),
+                                    &[
+                                        ("Height", c_h, Align::LEFT),
+                                        ("Block Hash", c_hash, Align::LEFT),
+                                        ("Txs", c_txs, Align::LEFT),
+                                        ("Size", c_size, Align::LEFT),
+                                        ("Timestamp", c_ts, Align::RIGHT),
+                                    ],
                                 );
-                                ui.end_row();
-                            }
-                        });
+                                for (idx, (h, hash, txs, bytes, ts)) in
+                                    snap.recent_blocks.iter().enumerate()
+                                {
+                                    table_zebra_row(ui, p, idx, row_w, |ui| {
+                                        let h_url = explorer::block_height_url(*h);
+                                        let h_tip = explorer::explorer_tooltip(
+                                            &format!("block #{h}"),
+                                            &h_url,
+                                            self.network,
+                                        );
+                                        table_cell(ui, c_h, Align::LEFT, |ui| {
+                                            if explorer_link(
+                                                ui,
+                                                p,
+                                                &format!("#{h}"),
+                                                FontId::new(12.0, FontFamily::Monospace),
+                                                p.accent,
+                                                &h_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_url = Some(h_url);
+                                            }
+                                        });
+                                        let hash_url = explorer::block_hash_url(hash);
+                                        let hash_tip = explorer::explorer_tooltip(
+                                            "block",
+                                            &hash_url,
+                                            self.network,
+                                        );
+                                        let shown_hash = fit_str_middle(
+                                            hash,
+                                            (c_hash - 24.0).max(120.0),
+                                            7.3,
+                                            12,
+                                        );
+                                        table_cell(ui, c_hash, Align::LEFT, |ui| {
+                                            if explorer_link(
+                                                ui,
+                                                p,
+                                                &shown_hash,
+                                                FontId::new(12.0, FontFamily::Monospace),
+                                                p.text_primary,
+                                                &hash_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_url = Some(hash_url);
+                                            }
+                                        });
+                                        table_cell(ui, c_txs, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(txs.to_string())
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_primary),
+                                            );
+                                        });
+                                        table_cell(ui, c_size, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{bytes} B"))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        table_cell(ui, c_ts, Align::RIGHT, |ui| {
+                                            ui.label(
+                                                RichText::new(fmt_time(*ts))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                    });
+                                }
+                            });
+                    }
 
                     if !snap.mempool_summary.txs.is_empty() {
                         section_heading(
@@ -4516,41 +5232,88 @@ impl ScrupleApp {
                                 snap.mempool_summary.count, snap.mempool_summary.bytes
                             ),
                         );
-                        egui::Grid::new("mempool_tbl")
-                            .striped(true)
-                            .spacing([14.0, 7.0])
+                        let inner_w = (ui.available_width() - 18.0).max(580.0);
+                        let c_io = 72.0;
+                        let c_size = 86.0;
+                        let c_fee = 104.0;
+                        let c_rate = 104.0;
+                        let fixed_sum = c_io + c_size + c_fee + c_rate;
+                        let gaps = TABLE_COL_GAP * 4.0;
+                        let c_tx = (inner_w - fixed_sum - gaps).max(200.0);
+                        let row_w = fixed_sum + gaps + c_tx;
+
+                        egui::ScrollArea::horizontal()
+                            .id_salt("mempool_hscroll")
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for hdr in ["TxID", "I/O", "Size", "Fee", "Rate"] {
-                                    card_eyebrow(ui, p, hdr);
-                                }
-                                ui.end_row();
-                                for m in &snap.mempool_summary.txs {
-                                    let tx_url = explorer::tx_url(&m.txid);
-                                    let tx_tip = explorer::explorer_tooltip(
-                                        "transaction",
-                                        &tx_url,
-                                        self.network,
-                                    );
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        &short(&m.txid, 12),
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        p.text_primary,
-                                        &tx_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        open_url = Some(tx_url);
-                                    }
-                                    ui.label(format!("{}/{}", m.inputs, m.outputs));
-                                    ui.label(format!("{} B", m.bytes));
-                                    ui.label(format!("{} gr", fmt_grains(m.fee)));
-                                    ui.label(
-                                        RichText::new(format!("{:.2} gr/B", m.fee_per_byte))
-                                            .color(p.warning),
-                                    );
-                                    ui.end_row();
+                                table_header_bar(
+                                    ui,
+                                    p,
+                                    &[
+                                        ("TxID", c_tx, Align::LEFT),
+                                        ("I/O", c_io, Align::LEFT),
+                                        ("Size", c_size, Align::LEFT),
+                                        ("Fee", c_fee, Align::LEFT),
+                                        ("Rate", c_rate, Align::RIGHT),
+                                    ],
+                                );
+                                for (idx, m) in snap.mempool_summary.txs.iter().enumerate() {
+                                    table_zebra_row(ui, p, idx, row_w, |ui| {
+                                        let tx_url = explorer::tx_url(&m.txid);
+                                        let tx_tip = explorer::explorer_tooltip(
+                                            "transaction",
+                                            &tx_url,
+                                            self.network,
+                                        );
+                                        let shown_tx = fit_str_middle(
+                                            &m.txid,
+                                            (c_tx - 24.0).max(120.0),
+                                            7.3,
+                                            12,
+                                        );
+                                        table_cell(ui, c_tx, Align::LEFT, |ui| {
+                                            if explorer_link(
+                                                ui,
+                                                p,
+                                                &shown_tx,
+                                                FontId::new(12.0, FontFamily::Monospace),
+                                                p.text_primary,
+                                                &tx_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_url = Some(tx_url);
+                                            }
+                                        });
+                                        table_cell(ui, c_io, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}/{}", m.inputs, m.outputs))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        table_cell(ui, c_size, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{} B", m.bytes))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_secondary),
+                                            );
+                                        });
+                                        table_cell(ui, c_fee, Align::LEFT, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{} gr", fmt_grains(m.fee)))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.text_primary),
+                                            );
+                                        });
+                                        table_cell(ui, c_rate, Align::RIGHT, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{:.2} gr/B", m.fee_per_byte))
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(p.warning),
+                                            );
+                                        });
+                                    });
                                 }
                             });
                     }
@@ -4842,5 +5605,31 @@ impl ScrupleApp {
                 ui.add_space(24.0);
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fit_str_middle, fmt_duration_compact};
+
+    #[test]
+    fn fit_str_middle_reveals_full_or_scales_by_column_width() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(fit_str_middle(hash, 600.0, 7.3, 8), hash);
+
+        let medium = fit_str_middle(hash, 260.0, 7.3, 8);
+        assert!(medium.contains('…'));
+        assert!(medium.len() > 20 && medium.len() < hash.len());
+
+        let narrow = fit_str_middle(hash, 90.0, 7.3, 8);
+        assert_eq!(narrow, "01234567…89abcdef");
+    }
+
+    #[test]
+    fn fmt_duration_compact_formats_seconds_minutes_hours_days() {
+        assert_eq!(fmt_duration_compact(45), "45s");
+        assert_eq!(fmt_duration_compact(125), "2m 05s");
+        assert_eq!(fmt_duration_compact(7380), "2h 03m");
+        assert_eq!(fmt_duration_compact(90_000), "1d 1h");
     }
 }

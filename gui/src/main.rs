@@ -536,6 +536,7 @@ pub(crate) struct ScrupleApp {
     pub(crate) tab: Tab,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) new_peer: String,
+    pub(crate) peer_book_query: String,
     pub(crate) status_msg: Option<(bool, String, Instant)>,
     pub(crate) theme: ThemeMode,
     theme_applied: Option<ThemeMode>,
@@ -595,7 +596,9 @@ impl ScrupleApp {
         });
 
         let saved_pools = load_saved_pools(&data_dir);
-        let pool_poller_active = Arc::new(AtomicBool::new(initial_tab == Tab::Pool));
+        let pool_poller_active = Arc::new(AtomicBool::new(
+            initial_tab == Tab::Pool || (initial_tab == Tab::Overview && !saved_pools.is_empty()),
+        ));
         let pool_poller_state = Arc::new(Mutex::new(PoolPollerShared::default()));
         let pool_poller_wake = Arc::new(AtomicBool::new(false));
         let pool_poller_handle = spawn_pool_visualizer_poller(
@@ -652,6 +655,7 @@ impl ScrupleApp {
             tab: initial_tab,
             dialog,
             new_peer: String::new(),
+            peer_book_query: String::new(),
             status_msg: None,
             theme: ThemeMode::Dark,
             theme_applied: None,
@@ -1669,8 +1673,10 @@ impl eframe::App for ScrupleApp {
         self.render_sidebar(ui, &snap, &palette);
         self.visualizer_active
             .store(self.tab == Tab::Visualizer, Ordering::Release);
-        self.pool_poller_active
-            .store(self.tab == Tab::Pool, Ordering::Release);
+        self.pool_poller_active.store(
+            self.tab == Tab::Pool || (self.tab == Tab::Overview && self.miner_pool_mode),
+            Ordering::Release,
+        );
 
         // Main content canvas with generous margins
         let central_frame = egui::Frame::new()

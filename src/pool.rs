@@ -116,6 +116,7 @@ pub struct PoolStatusSnapshot {
     pub blocks_found: u64,
     pub pending_grains: u64,
     pub paid_grains: u64,
+    pub min_payout_grains: u64,
     pub pool_hps: u64,
     pub pool_workers: usize,
     pub height: u64,
@@ -1114,19 +1115,20 @@ pub fn run_pool_miner_with_telemetry(
                             network,
                             fee_bps,
                             maturity: _,
-                            min_payout_grains: _,
+                            min_payout_grains,
                             worker_id,
                             share_difficulty,
                         }) => {
                             live_share_diff.store(share_difficulty.max(1), Ordering::Relaxed);
                             eprintln!(
-                                "[pool-miner] connected to {pool_name} ({network}, {protocol}) worker_id={worker_id} fee={fee_bps}bps share_diff={share_difficulty}"
+                                "[pool-miner] connected to {pool_name} ({network}, {protocol}) worker_id={worker_id} fee={fee_bps}bps min_payout={min_payout_grains} share_diff={share_difficulty}"
                             );
                             telemetry.update(|s| {
                                 s.connected = true;
                                 s.pool_name = pool_name;
                                 s.network = network;
                                 s.fee_bps = fee_bps;
+                                s.min_payout_grains = min_payout_grains;
                                 s.share_difficulty = share_difficulty;
                                 s.last_error = None;
                             });
@@ -1633,5 +1635,35 @@ mod tests {
         assert_eq!(min.height, 12);
         assert!(min.client_agents.is_empty());
         assert!(min.hashrate_history.is_empty());
+    }
+
+    #[test]
+    fn welcome_deserializes_min_payout_grains_and_snapshot_default() {
+        let snap = PoolStatusSnapshot::default();
+        assert_eq!(snap.min_payout_grains, 0);
+
+        let raw = r#"{
+            "type": "welcome",
+            "protocol": "scruple-pool-v1",
+            "pool_name": "Community Pool",
+            "network": "mainnet",
+            "fee_bps": 100,
+            "maturity": 24,
+            "min_payout_grains": 10000000,
+            "worker_id": "w1",
+            "share_difficulty": 512
+        }"#;
+        let msg: PoolServerMsg = serde_json::from_str(raw).unwrap();
+        match msg {
+            PoolServerMsg::Welcome {
+                min_payout_grains,
+                pool_name,
+                ..
+            } => {
+                assert_eq!(pool_name, "Community Pool");
+                assert_eq!(min_payout_grains, 10_000_000);
+            }
+            other => panic!("unexpected parsed message: {other:?}"),
+        }
     }
 }

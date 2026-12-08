@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 
 use scruple::params::{NetworkParams, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH, TICKER};
-use scruple::pool::{fetch_pool_rest_overview, PoolRestOverview, PoolStatusSnapshot, PoolWorkerSummary};
+use scruple::pool::{fetch_pool_rest_overview, PoolRestOverview, PoolStatusSnapshot};
 use scruple::rpc::SpendableUtxo;
 
 use crate::snapshot::{
@@ -114,7 +114,6 @@ pub(crate) struct MergedPoolTelemetry {
     pub best_difficulty: u64,
     pub estimated_pplns_share_pct: f64,
     pub estimated_next_block_grains: u64,
-    pub worker_list: Vec<PoolWorkerSummary>,
     pub last_error: Option<String>,
 }
 
@@ -182,15 +181,11 @@ pub(crate) fn merge_pool_telemetry(
         .map(|r| r.blocks_found)
         .unwrap_or_else(|| ws.map(|s| s.blocks_found as usize).unwrap_or(0));
 
-    let worker_list = rest
-        .map(|r| {
-            if !r.miner_workers.is_empty() {
-                r.miner_workers.clone()
-            } else {
-                r.active_worker_list.clone()
-            }
-        })
-        .unwrap_or_default();
+    let min_payout_grains = ws
+        .map(|s| s.min_payout_grains)
+        .filter(|&v| v > 0)
+        .or_else(|| rest.map(|r| r.min_payout_grains))
+        .unwrap_or(0);
 
     MergedPoolTelemetry {
         pool_name,
@@ -198,7 +193,7 @@ pub(crate) fn merge_pool_telemetry(
         connected_ws: ws.is_some_and(|s| s.connected),
         rest_ok: rest.is_some(),
         fee_bps,
-        min_payout_grains: rest.map(|r| r.min_payout_grains).unwrap_or(0),
+        min_payout_grains,
         pool_hps,
         pool_hps_1h: rest.map(|r| r.pool_hashrate_1h_hps).unwrap_or(0),
         active_workers,
@@ -216,7 +211,6 @@ pub(crate) fn merge_pool_telemetry(
         best_difficulty,
         estimated_pplns_share_pct: rest.map(|r| r.estimated_pplns_share_pct).unwrap_or(0.0),
         estimated_next_block_grains: rest.map(|r| r.estimated_next_block_grains).unwrap_or(0),
-        worker_list,
         last_error: rest_err
             .map(str::to_owned)
             .or_else(|| ws.and_then(|s| s.last_error.clone())),
@@ -2033,7 +2027,7 @@ mod tests {
                 best_difficulty: 12_500,
                 ..Default::default()
             }),
-            miner_workers: vec![PoolWorkerSummary {
+            miner_workers: vec![scruple::pool::PoolWorkerSummary {
                 worker_name: "office-pc".into(),
                 ..Default::default()
             }],
@@ -2058,8 +2052,7 @@ mod tests {
         assert_eq!(merged.paid_grains, 99_000_000);
         assert_eq!(merged.best_difficulty, 12_500);
         assert_eq!(merged.blocks_found, 4);
+        assert_eq!(merged.min_payout_grains, 10_000_000);
         assert_eq!(merged.estimated_next_block_grains, 51_480_000);
-        assert_eq!(merged.worker_list.len(), 1);
-        assert_eq!(merged.worker_list[0].worker_name, "office-pc");
     }
 }
