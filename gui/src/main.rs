@@ -6,6 +6,8 @@ mod dialogs;
 mod explorer;
 mod fees;
 mod icons;
+mod inspector;
+mod ledger_ui;
 mod miner;
 mod multisig;
 mod pool_view;
@@ -50,7 +52,7 @@ use miner::{
 use multisig::MultisigState;
 use pool_view::PoolSubTab;
 use power::ActivityGuard;
-use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
+use snapshot::{spawn_snapshot_worker, UiSnapshot};
 use theme::{Palette, ThemeMode};
 use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerView};
 use wallet_store::{ActiveWallet, WalletFileInfo};
@@ -156,6 +158,7 @@ pub(crate) fn fmt_xsl_sym(grains: u64) -> String {
     format!("{SYMBOL} {} {TICKER}", fmt_xsl(grains))
 }
 
+#[cfg(test)]
 pub(crate) fn fmt_xsl_signed(grains: i64) -> String {
     if grains < 0 {
         format!("-{SYMBOL} {}", fmt_xsl(grains.unsigned_abs()))
@@ -299,8 +302,15 @@ pub(crate) enum Tab {
     Receive,
     Multisig,
     Visualizer,
+    SoloMiner,
     Pool,
     Node,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeSubView {
+    Peers,
+    BlocksMempool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +344,9 @@ pub(crate) struct WalletViewState {
     pub(crate) recv_show_change: bool,
     pub(crate) hist_query: String,
     pub(crate) hist_dir: usize,
+    pub(crate) selected_txid: Option<String>,
+    pub(crate) selected_coin: Option<OutPoint>,
+    pub(crate) selected_address: Option<String>,
 }
 
 impl Default for WalletViewState {
@@ -353,6 +366,9 @@ impl Default for WalletViewState {
             recv_show_change: false,
             hist_query: String::new(),
             hist_dir: 0,
+            selected_txid: None,
+            selected_coin: None,
+            selected_address: None,
         }
     }
 }
@@ -420,9 +436,6 @@ pub(crate) enum Dialog {
     Qr {
         address: String,
     },
-    TxDetail {
-        entry: Box<ChainTxHistoryRow>,
-    },
 }
 
 impl Dialog {
@@ -476,8 +489,7 @@ impl Dialog {
             Dialog::Backup { .. }
             | Dialog::ConfirmSend { .. }
             | Dialog::DeleteWallet { .. }
-            | Dialog::Qr { .. }
-            | Dialog::TxDetail { .. } => {}
+            | Dialog::Qr { .. } => {}
         }
     }
 }
@@ -534,6 +546,7 @@ pub(crate) struct ScrupleApp {
     // Multisig & UI navigation / dialogs / visual polish
     pub(crate) multisig: MultisigState,
     pub(crate) tab: Tab,
+    pub(crate) node_sub_view: NodeSubView,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) new_peer: String,
     pub(crate) peer_book_query: String,
@@ -653,6 +666,7 @@ impl ScrupleApp {
             last_hashrate_sample: Instant::now(),
             multisig: MultisigState::default(),
             tab: initial_tab,
+            node_sub_view: NodeSubView::Peers,
             dialog,
             new_peer: String::new(),
             peer_book_query: String::new(),
@@ -1672,7 +1686,7 @@ impl eframe::App for ScrupleApp {
         // Left navigation & wallet rail
         self.render_sidebar(ui, &snap, &palette);
         self.visualizer_active
-            .store(self.tab == Tab::Visualizer, Ordering::Release);
+            .store(matches!(self.tab, Tab::Visualizer | Tab::SoloMiner), Ordering::Release);
         self.pool_poller_active.store(
             self.tab == Tab::Pool || (self.tab == Tab::Overview && self.miner_pool_mode),
             Ordering::Release,
@@ -1696,6 +1710,7 @@ impl eframe::App for ScrupleApp {
                     Tab::Receive => self.tab_receive(ui, &snap, &palette),
                     Tab::Multisig => self.tab_multisig(ui, &palette),
                     Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
+                    Tab::SoloMiner => self.tab_solo_miner(ui, &snap, &palette),
                     Tab::Pool => self.tab_pool(ui, &snap, &palette),
                     Tab::Node => self.tab_node(ui, &snap, &palette),
                 }
@@ -1781,6 +1796,7 @@ fn parse_tab(tab_str: &str) -> Tab {
         "receive" => Tab::Receive,
         "multisig" | "cosign" => Tab::Multisig,
         "visualizer" | "charts" | "richlist" => Tab::Visualizer,
+        "mining" | "miner" | "solo" | "solo-miner" => Tab::SoloMiner,
         "pool" | "pools" | "mining-pool" => Tab::Pool,
         "node" | "blocks" | "peers" => Tab::Node,
         _ => Tab::Overview,
@@ -1939,6 +1955,7 @@ fn run_gui() -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| data_dir.join("wallets"));
     let initial_tab = parse_tab(&args.tab);
+    let initial_node_blocks = args.tab.trim().eq_ignore_ascii_case("blocks");
 
     if let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() {
         if !addr.ip().is_loopback() {
@@ -2084,7 +2101,7 @@ fn run_gui() -> Result<(), String> {
         Box::new(move |cc| {
             theme::install_modern_fonts(&cc.egui_ctx);
             theme::apply_theme(&cc.egui_ctx, ThemeMode::Dark);
-            Ok(Box::new(ScrupleApp::new(
+            let mut app = ScrupleApp::new(
                 ctx,
                 data_dir,
                 wallets_dir,
@@ -2094,7 +2111,11 @@ fn run_gui() -> Result<(), String> {
                 network,
                 rpc_addr,
                 initial_tab,
-            )))
+            );
+            if initial_node_blocks {
+                app.node_sub_view = NodeSubView::BlocksMempool;
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("GUI error: {e}"))
@@ -2627,6 +2648,8 @@ mod tests {
         assert_eq!(parse_tab("richlist"), Tab::Visualizer);
         assert_eq!(parse_tab("pool"), Tab::Pool);
         assert_eq!(parse_tab("pools"), Tab::Pool);
+        assert_eq!(parse_tab("solo"), Tab::SoloMiner);
+        assert_eq!(parse_tab("mining"), Tab::SoloMiner);
         assert_eq!(parse_tab("unknown-tab"), Tab::Overview);
     }
 }
