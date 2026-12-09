@@ -2,13 +2,14 @@
 
 use std::sync::atomic::Ordering;
 
-use eframe::egui::{
-    self, Align, FontFamily, FontId, Layout, Margin, RichText, Ui, Vec2,
-};
+use eframe::egui::{self, Align, FontFamily, FontId, Layout, Margin, RichText, Ui, Vec2};
 
 use scruple::crypto::parse_address_for_network;
 use scruple::params::TICKER;
-use scruple::pool::{validate_pool_url, PoolRestOverview, PoolWorkerSummary};
+use scruple::pool::{
+    is_unencrypted_remote_pool_url, validate_pool_url, PoolRestOverview, PoolWorkerSummary,
+    PROTOCOL_VERSION,
+};
 
 use crate::explorer;
 use crate::icons::{paint_icon, Icon};
@@ -69,7 +70,7 @@ impl ScrupleApp {
         ui.horizontal(|ui| {
             card_eyebrow(ui, p, form_title);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                pill_badge(ui, p, "scruple-pool-v1", p.info);
+                pill_badge(ui, p, PROTOCOL_VERSION, p.info);
             });
         });
         ui.add_space(8.0);
@@ -152,6 +153,13 @@ impl ScrupleApp {
                         .font(FontId::new(11.0, FontFamily::Proportional))
                         .color(p.text_muted),
                 );
+                if url_valid && is_unencrypted_remote_pool_url(&url_trimmed) {
+                    ui.label(
+                        RichText::new("Warning: remote ws:// traffic is unencrypted; prefer wss:// outside localhost.")
+                            .font(FontId::new(11.0, font_semibold()))
+                            .color(p.warning),
+                    );
+                }
             });
         };
 
@@ -183,9 +191,11 @@ impl ScrupleApp {
                         .desired_width(f32::INFINITY),
                 );
                 ui.label(
-                    RichText::new("Identifies this rig in your connected worker list (blank -> desktop).")
-                        .font(FontId::new(11.0, FontFamily::Proportional))
-                        .color(p.text_muted),
+                    RichText::new(
+                        "Identifies this rig in your connected worker list (blank -> desktop).",
+                    )
+                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .color(p.text_muted),
                 );
             });
 
@@ -222,9 +232,11 @@ impl ScrupleApp {
                         .desired_width(f32::INFINITY),
                 );
                 ui.label(
-                    RichText::new("Optional xsl1... override; leave blank to auto-credit your open wallet.")
-                        .font(FontId::new(11.0, FontFamily::Proportional))
-                        .color(p.text_muted),
+                    RichText::new(
+                        "Optional xsl1... override; leave blank to auto-credit your open wallet.",
+                    )
+                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .color(p.text_muted),
                 );
             });
         };
@@ -765,6 +777,13 @@ impl ScrupleApp {
                                 ("No Pool Saved".to_string(), p.text_muted, false)
                             };
                             status_pill(ui, p, &badge_txt, badge_col, pulse);
+                            if ws_snap.as_ref().is_some_and(|ps| ps.plaintext_ws)
+                                || selected_entry
+                                    .as_ref()
+                                    .is_some_and(|e| is_unencrypted_remote_pool_url(&e.url))
+                            {
+                                pill_badge(ui, p, "Unencrypted ws://", p.warning);
+                            }
                         });
                     });
 
@@ -1196,7 +1215,14 @@ impl ScrupleApp {
                     ui,
                     p,
                     &tracks,
-                    &["Worker Name", "Client", "Hashrate", "VarDiff", "Best Roll", "Uptime"],
+                    &[
+                        "Worker Name",
+                        "Client",
+                        "Hashrate",
+                        "VarDiff",
+                        "Best Roll",
+                        "Uptime",
+                    ],
                     row_w,
                 );
             } else {
@@ -1220,8 +1246,15 @@ impl ScrupleApp {
                 } else {
                     w.agent.as_str()
                 };
-                render_locked_row(ui, p, 36.0, row_w, false, false, &tracks, |col, ui, _| {
-                    match col {
+                render_locked_row(
+                    ui,
+                    p,
+                    36.0,
+                    row_w,
+                    false,
+                    false,
+                    &tracks,
+                    |col, ui, _| match col {
                         0 => {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1278,8 +1311,8 @@ impl ScrupleApp {
                                 .color(p.text_muted),
                             );
                         }
-                    }
-                });
+                    },
+                );
             }
         });
     }
@@ -1295,7 +1328,13 @@ impl ScrupleApp {
     ) {
         let effort = rest.map(|r| r.current_effort_pct).unwrap_or(0.0);
         let round_sh = rest
-            .map(|r| if r.pool_round_shares > 0 { r.pool_round_shares } else { r.round_shares })
+            .map(|r| {
+                if r.pool_round_shares > 0 {
+                    r.pool_round_shares
+                } else {
+                    r.round_shares
+                }
+            })
             .unwrap_or(merged.round_shares);
         let eta_secs = rest
             .map(|r| r.expected_block_eta_secs)
@@ -1329,7 +1368,9 @@ impl ScrupleApp {
                 ui.label(
                     RichText::new(format!(
                         "Block ETA: {}",
-                        eta_secs.map(fmt_duration_short).unwrap_or_else(|| "—".into())
+                        eta_secs
+                            .map(fmt_duration_short)
+                            .unwrap_or_else(|| "—".into())
                     ))
                     .font(FontId::new(12.0, FontFamily::Monospace))
                     .color(p.text_primary),
@@ -1413,9 +1454,13 @@ fn render_pool_fleet_and_scores(ui: &mut Ui, p: &Palette, rest: Option<&PoolRest
             for a in agents.iter().take(10) {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(if a.agent.is_empty() { "scruple" } else { &a.agent })
-                            .font(FontId::new(11.5, font_semibold()))
-                            .color(p.text_primary),
+                        RichText::new(if a.agent.is_empty() {
+                            "scruple"
+                        } else {
+                            &a.agent
+                        })
+                        .font(FontId::new(11.5, font_semibold()))
+                        .color(p.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
@@ -1450,7 +1495,10 @@ fn render_pool_fleet_and_scores(ui: &mut Ui, p: &Palette, rest: Option<&PoolRest
             let now = now_unix_secs();
             for s in scores.iter().take(10) {
                 let age = if s.timestamp > 0 {
-                    format!("{} ago", fmt_duration_short(now.saturating_sub(s.timestamp)))
+                    format!(
+                        "{} ago",
+                        fmt_duration_short(now.saturating_sub(s.timestamp))
+                    )
                 } else {
                     "—".into()
                 };
@@ -1521,13 +1569,7 @@ fn render_pool_blocks_and_payouts(
                     (ColSpec::Fixed(146.0), Align::RIGHT),
                 ],
             );
-            render_locked_header(
-                ui,
-                p,
-                &tracks,
-                &["Block", "Status", "Reward"],
-                total_w,
-            );
+            render_locked_header(ui, p, &tracks, &["Block", "Status", "Reward"], total_w);
             for b in blocks.iter().take(10) {
                 let status_col = match b.status.as_str() {
                     "confirmed" => p.success,
@@ -1579,14 +1621,7 @@ fn render_pool_blocks_and_payouts(
                             }
                         }
                         _ => {
-                            tabular_xsl_label(
-                                ui,
-                                p,
-                                b.reward_grains,
-                                None,
-                                p.text_primary,
-                                12.0,
-                            );
+                            tabular_xsl_label(ui, p, b.reward_grains, None, p.text_primary, 12.0);
                         }
                     },
                 );
@@ -1616,13 +1651,7 @@ fn render_pool_blocks_and_payouts(
                     (ColSpec::Fixed(148.0), Align::RIGHT),
                 ],
             );
-            render_locked_header(
-                ui,
-                p,
-                &tracks,
-                &["TxID", "Recips", "Sent"],
-                total_w,
-            );
+            render_locked_header(ui, p, &tracks, &["TxID", "Recips", "Sent"], total_w);
             for py in payouts.iter().take(10) {
                 let t_url = explorer::tx_url(&py.txid_hex);
                 let tip = explorer::explorer_tooltip("payout transaction", &t_url, network);
@@ -1657,14 +1686,7 @@ fn render_pool_blocks_and_payouts(
                             );
                         }
                         _ => {
-                            tabular_xsl_label(
-                                ui,
-                                p,
-                                py.total_grains,
-                                None,
-                                p.success,
-                                12.0,
-                            );
+                            tabular_xsl_label(ui, p, py.total_grains, None, p.success, 12.0);
                         }
                     },
                 );

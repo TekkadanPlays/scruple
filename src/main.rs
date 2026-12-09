@@ -185,18 +185,18 @@ enum Commands {
         #[arg(long)]
         passphrase: Option<String>,
         /// Explicit reward address (Bech32m xsl1.../txsl1.../dxsl1... or legacy xsl1:/xsl2:) (overrides --wallet)
-        #[arg(long, alias = "address")]
+        #[arg(long, visible_alias = "address")]
         to: Option<String>,
         /// Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "pool")]
         blocks: Option<u64>,
         /// Run a continuous local multi-threaded RandomX solo miner (get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
         #[arg(long, default_value_t = false)]
         continuous: bool,
-        /// Connect to a `scruple-pool-v1` mining pool WebSocket URL (`ws://...` or `wss://...`) instead of solo RPC mining
+        /// Connect to an external `scruple-pool-v1` mining pool WebSocket URL (`ws://` or `wss://`) instead of local node RPC
         #[arg(long)]
         pool: Option<String>,
-        /// Worker name reported to the mining pool when using `--pool`
+        /// Worker name reported to the mining pool when `--pool` is enabled
         #[arg(long, default_value = "default")]
         worker: String,
         /// Number of CPU worker threads for RandomX mining
@@ -2048,9 +2048,15 @@ fn run() -> Result<(), String> {
             full_mem,
         } => {
             if let Some(pool_url) = pool {
+                if rpc.is_some() || cookie.is_some() {
+                    eprintln!(
+                        "[warn] --rpc and --cookie are ignored in --pool mode (pool supplies block templates over WebSocket)"
+                    );
+                }
                 let pool_url = validate_pool_url(&pool_url)?;
+                let net = network.unwrap_or(Network::Mainnet);
                 let reward_address = if let Some(addr) = to {
-                    parse_recipient_checked(&addr, network)?;
+                    parse_recipient_checked(&addr, Some(net))?;
                     addr
                 } else {
                     let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
@@ -2059,24 +2065,35 @@ fn run() -> Result<(), String> {
                         let save_pass = new_wallet_passphrase(passphrase, false)?;
                         let (w, mnemonic) = Wallet::create_new();
                         let mnemonic = Zeroizing::new(mnemonic);
-                        let addr = w
+                        let hash = w
                             .keys
                             .first()
-                            .map(|k| k.address.clone())
-                            .ok_or("empty wallet")?;
+                            .ok_or("empty wallet")?
+                            .addr_hash()
+                            .map_err(|e| e.to_string())?;
+                        let addr = format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &hash);
                         w.save_with_passphrase(&path, pass_str(&save_pass))
                             .map_err(|e| e.to_string())?;
+                        if save_pass.is_none() {
+                            eprintln!(
+                                "[warn] auto-created UNENCRYPTED mining wallet at {} (mode 0600); for encrypted storage create one first with `scruple wallet new --wallet {} --encrypt` or set ${PASSPHRASE_ENV}",
+                                path.display(),
+                                path.display()
+                            );
+                        }
                         println!("Created new HD mining wallet in {}:", path.display());
                         print_mnemonic_backup(&mnemonic);
                         addr
                     } else {
                         let (w, _, _) = load_existing_wallet(&path, passphrase)?;
-                        w.keys
+                        let k = w
+                            .keys
                             .iter()
                             .find(|k| !k.is_change())
                             .or_else(|| w.keys.first())
-                            .map(|k| k.address.clone())
-                            .ok_or("wallet has no addresses")?
+                            .ok_or("wallet has no addresses")?;
+                        let hash = k.addr_hash().map_err(|e| e.to_string())?;
+                        format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &hash)
                     };
                     drop(wallet_lock);
                     addr
@@ -2099,7 +2116,8 @@ fn run() -> Result<(), String> {
                     })
                 };
                 let cfg =
-                    PoolMineConfig::new(pool_url, reward_address, worker, threads.max(1), full_mem);
+                    PoolMineConfig::new(pool_url, reward_address, worker, threads.max(1), full_mem)
+                        .with_network(net);
                 let res = run_pool_miner(&cfg, stop);
                 bridge_done.store(true, Ordering::SeqCst);
                 let _ = stop_bridge.join();
@@ -2935,6 +2953,8 @@ mod tests {
             "mine",
             "--pool",
             "wss://pool.example.com/ws",
+            "--address",
+            "xsl1testaddr",
             "--worker",
             "office-rig",
             "--threads",
@@ -2944,16 +2964,27 @@ mod tests {
         match cli_pool.command {
             Commands::Mine {
                 pool,
+                to,
                 worker,
                 threads,
                 ..
             } => {
                 assert_eq!(pool.as_deref(), Some("wss://pool.example.com/ws"));
+                assert_eq!(to.as_deref(), Some("xsl1testaddr"));
                 assert_eq!(worker, "office-rig");
                 assert_eq!(threads, 8);
             }
             _ => panic!("expected Mine"),
         }
+        assert!(Cli::try_parse_from([
+            "scruple",
+            "mine",
+            "--pool",
+            "wss://pool.example.com/ws",
+            "--blocks",
+            "5",
+        ])
+        .is_err());
 
         assert!(Cli::try_parse_from(["scruple", "node", "--nostr-anchor", "00"]).is_err());
         assert!(Cli::try_parse_from(["scruple", "node", "--genesis-time", "1800000000"]).is_err());

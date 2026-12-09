@@ -3,7 +3,7 @@ members = [".", "gui"]
 
 [package]
 name = "scruple"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2021"
 authors = ["Scruple Developers"]
 license = "MIT"
@@ -31,8 +31,11 @@ rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqisign-rs = "0.6"
-sqisign-verify = "0.6"
+# Pinned to exact patch versions: deterministic HD wallet derivation (`scruple-hd-v1` /
+# `scruple-ms-hd-v1`) feeds `ChaCha20Rng` into `sqisign_rs::generate`, so any upstream
+# keygen tweak would silently alter derived addresses for existing 24-word BIP-39 seeds.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
 thiserror = "2.0"
-tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "__rustls-tls"] }
 zeroize = { version = "1", features = ["derive"] }

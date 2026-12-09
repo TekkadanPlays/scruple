@@ -3,9 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{
-    self, Align, Color32, FontFamily, FontId, Layout, RichText, Ui, Vec2,
-};
+use eframe::egui::{self, Align, Color32, FontFamily, FontId, Layout, RichText, Ui, Vec2};
 
 use scruple::crypto::format_address;
 use scruple::rpc::SpendableUtxo;
@@ -119,8 +117,7 @@ impl ScrupleApp {
             ui.add_space(10.0);
 
             let tx_explorer_url = explorer::tx_url(&entry.txid_hex);
-            let tx_tip =
-                explorer::explorer_tooltip("transaction", &tx_explorer_url, self.network);
+            let tx_tip = explorer::explorer_tooltip("transaction", &tx_explorer_url, self.network);
 
             egui::ScrollArea::vertical()
                 .id_salt("tx_inspector_scroll")
@@ -156,42 +153,42 @@ impl ScrupleApp {
                                     .font(FontId::new(12.0, FontFamily::Proportional))
                                     .color(p.text_muted),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                match entry.height {
-                                    Some(h) => {
-                                        let blk_url = explorer::block_height_url(h);
-                                        let blk_tip = explorer::explorer_tooltip(
-                                            &format!("block #{h}"),
-                                            &blk_url,
-                                            self.network,
-                                        );
-                                        if explorer_link(
-                                            ui,
-                                            p,
-                                            &format!("#{h}"),
-                                            FontId::new(12.0, FontFamily::Monospace),
-                                            p.accent,
-                                            &blk_tip,
-                                        )
-                                        .clicked()
-                                        {
-                                            open_url = Some(blk_url);
-                                        }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match entry
+                                .height
+                            {
+                                Some(h) => {
+                                    let blk_url = explorer::block_height_url(h);
+                                    let blk_tip = explorer::explorer_tooltip(
+                                        &format!("block #{h}"),
+                                        &blk_url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &format!("#{h}"),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.accent,
+                                        &blk_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(blk_url);
                                     }
-                                    None if entry.confirmed => {
-                                        ui.label(
-                                            RichText::new("Pruned")
-                                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                                .color(p.text_muted),
-                                        );
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new("Mempool")
-                                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                                .color(p.warning),
-                                        );
-                                    }
+                                }
+                                None if entry.confirmed => {
+                                    ui.label(
+                                        RichText::new("Pruned")
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("Mempool")
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.warning),
+                                    );
                                 }
                             });
                         });
@@ -221,7 +218,12 @@ impl ScrupleApp {
                         }
                         if entry.bytes > 0 {
                             hairline(ui, p);
-                            kv(ui, "Size", format!("{} bytes", entry.bytes), p.text_secondary);
+                            kv(
+                                ui,
+                                "Size",
+                                format!("{} bytes", entry.bytes),
+                                p.text_secondary,
+                            );
                         }
                         if !entry.wtxid_hex.is_empty() {
                             hairline(ui, p);
@@ -275,8 +277,7 @@ impl ScrupleApp {
                             open_url = Some(tx_explorer_url);
                         }
                         if !entry.raw_hex.is_empty()
-                            && small_pill_button(ui, p, "Raw Hex", Some(Icon::Copy), None)
-                                .clicked()
+                            && small_pill_button(ui, p, "Raw Hex", Some(Icon::Copy), None).clicked()
                         {
                             ui.ctx().copy_text(entry.raw_hex.clone());
                             self.set_ok("Raw transaction hex copied.");
@@ -417,6 +418,7 @@ impl ScrupleApp {
     }
 
     /// Right-hand Coin (UTXO) Inspector panel for labeling, freezing, and single-coin spending.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_coin_inspector(
         &mut self,
         ui: &mut Ui,
@@ -439,11 +441,7 @@ impl ScrupleApp {
                 tx_direction_icon(
                     ui,
                     p,
-                    if frozen {
-                        Icon::Snowflake
-                    } else {
-                        Icon::Coins
-                    },
+                    if frozen { Icon::Snowflake } else { Icon::Coins },
                     if frozen {
                         p.cyan
                     } else if !s.mature {
@@ -491,7 +489,10 @@ impl ScrupleApp {
                 if frozen {
                     pill_badge(ui, p, "Frozen", p.cyan);
                 } else if !s.mature {
-                    let rem = op.height.saturating_add(maturity).saturating_sub(next_height);
+                    let rem = op
+                        .height
+                        .saturating_add(maturity)
+                        .saturating_sub(next_height);
                     pill_badge(ui, p, &format!("Immature · {rem} blk left"), p.warning);
                 } else if pending {
                     pill_badge(ui, p, "Pending Spend", p.info);
@@ -522,8 +523,11 @@ impl ScrupleApp {
             ui.add_space(10.0);
 
             let blk_url = explorer::block_height_url(op.height);
-            let blk_tip =
-                explorer::explorer_tooltip(&format!("block #{}", op.height), &blk_url, self.network);
+            let blk_tip = explorer::explorer_tooltip(
+                &format!("block #{}", op.height),
+                &blk_url,
+                self.network,
+            );
             let addr_url = explorer::address_url(&addr_str);
             let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
 
@@ -629,6 +633,7 @@ impl ScrupleApp {
 
     /// Right-hand Address Inspector with scannable QR, label editor, and actions.
     /// Returns `(close_inspector, labels_changed)`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_address_inspector(
         &mut self,
         ui: &mut Ui,
@@ -738,7 +743,8 @@ impl ScrupleApp {
 
             card_eyebrow(ui, p, "Address Label");
             ui.add_space(4.0);
-            if self.inline_label_cell(ui, address, "Add label (e.g. Pool Payout)…", f32::INFINITY) {
+            if self.inline_label_cell(ui, address, "Add label (e.g. Pool Payout)…", f32::INFINITY)
+            {
                 labels_changed = true;
             }
 

@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use scruple::crypto::Hash32;
 use scruple::p2p::NodeContext;
+use scruple::params::{Network, NetworkParams};
 use scruple::pool::{
     run_pool_miner_with_telemetry, validate_pool_url, PoolLiveTelemetry, PoolMineConfig,
+    PoolStatusSnapshot,
 };
 use scruple::pow::{RandomXMiner, RandomXMode};
 use serde::{Deserialize, Serialize};
@@ -65,7 +67,6 @@ pub struct MinerControl {
     pub blocks_found: AtomicU64,
     pub total_hashes: AtomicU64,
     pub best_difficulty: Arc<AtomicU64>,
-    pub using_large_pages: AtomicBool,
     pub initializing_dataset: AtomicBool,
     pub pool_telemetry: Mutex<Option<Arc<PoolLiveTelemetry>>>,
     active_payout: Mutex<Option<ActivePayoutInfo>>,
@@ -83,7 +84,6 @@ impl MinerControl {
             blocks_found: AtomicU64::new(0),
             total_hashes: AtomicU64::new(0),
             best_difficulty: Arc::new(AtomicU64::new(0)),
-            using_large_pages: AtomicBool::new(false),
             initializing_dataset: AtomicBool::new(false),
             pool_telemetry: Mutex::new(None),
             active_payout: Mutex::new(None),
@@ -91,12 +91,9 @@ impl MinerControl {
         }
     }
 
-    pub fn pool_snapshot(&self) -> Option<scruple::pool::PoolStatusSnapshot> {
-        self.pool_telemetry
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|t| t.snapshot())
+    pub fn pool_snapshot(&self) -> Option<PoolStatusSnapshot> {
+        let guard = self.pool_telemetry.lock().unwrap();
+        guard.as_ref().map(|t| t.snapshot())
     }
 
     pub fn set_active_payout(&self, hd_index: Option<u32>, address: String) {
@@ -205,7 +202,6 @@ pub fn spawn_continuous_miner(
         RandomXMode::Light
     };
     miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
-    miner_ctrl.best_difficulty.store(0, Ordering::Relaxed);
 
     thread::spawn(move || {
         // Hold macOS App Nap & idle-system-sleep inhibition for the entire
@@ -272,9 +268,6 @@ pub fn spawn_continuous_miner(
                 continue;
             }
             miner_ctrl
-                .using_large_pages
-                .store(rx_miner.using_large_pages(), Ordering::Relaxed);
-            miner_ctrl
                 .initializing_dataset
                 .store(false, Ordering::Relaxed);
 
@@ -303,13 +296,12 @@ pub fn spawn_continuous_miner(
                 })
             };
 
-            let solved = rx_miner.mine_header_with_best_diff(
+            let solved = rx_miner.mine_header(
                 seed,
                 block.header.clone(),
                 threads,
                 Arc::clone(&template_cancel),
                 Arc::clone(&hash_counter),
-                Some(Arc::clone(&miner_ctrl.best_difficulty)),
             );
             watcher_done.store(true, Ordering::SeqCst);
             let _ = watcher_handle.join();
@@ -427,9 +419,6 @@ pub fn spawn_single_block_miner(
                 break;
             }
             miner_ctrl
-                .using_large_pages
-                .store(rx.using_large_pages(), Ordering::Relaxed);
-            miner_ctrl
                 .initializing_dataset
                 .store(false, Ordering::Relaxed);
 
@@ -522,6 +511,7 @@ pub fn spawn_gui_pool_miner(
     pool_url: String,
     reward_address: String,
     worker_name: String,
+    network: Network,
     miner_ctrl: Arc<MinerControl>,
     threads: usize,
     full_mem: bool,
@@ -535,6 +525,8 @@ pub fn spawn_gui_pool_miner(
     *miner_ctrl.pool_telemetry.lock().unwrap() = Some(Arc::clone(&tel));
 
     thread::spawn(move || {
+        let _activity_guard = ActivityGuard::begin_mining();
+
         if let Err(e) = validate_pool_url(&pool_url) {
             miner_ctrl.push_event(true, e);
             miner_ctrl.running.store(false, Ordering::SeqCst);
@@ -543,17 +535,15 @@ pub fn spawn_gui_pool_miner(
             return;
         }
 
-        // Hold macOS App Nap & idle-system-sleep inhibition for the entire
-        // lifetime of the pool mining worker so background mining never stalls.
-        let _activity_guard = ActivityGuard::begin_mining();
-
         let stop = Arc::new(AtomicBool::new(false));
         let tel_bridge = Arc::clone(&tel);
         let ctrl_bridge = Arc::clone(&miner_ctrl);
         let stop_bridge = Arc::clone(&stop);
         let bridge_handle = thread::spawn(move || {
             let mut last_blocks = 0u64;
-            while ctrl_bridge.running.load(Ordering::Relaxed) {
+            while ctrl_bridge.running.load(Ordering::Relaxed)
+                && !stop_bridge.load(Ordering::Relaxed)
+            {
                 ctrl_bridge.hashrate.store(
                     tel_bridge.hashrate.load(Ordering::Relaxed),
                     Ordering::Relaxed,
@@ -566,23 +556,22 @@ pub fn spawn_gui_pool_miner(
                     tel_bridge.best_difficulty.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
-                ctrl_bridge.using_large_pages.store(
-                    tel_bridge.using_large_pages.load(Ordering::Relaxed),
-                    Ordering::Relaxed,
-                );
                 ctrl_bridge.initializing_dataset.store(
                     tel_bridge.initializing_dataset.load(Ordering::Relaxed),
                     Ordering::Relaxed,
                 );
                 let snap = tel_bridge.snapshot();
                 if snap.blocks_found > last_blocks {
-                    let delta = snap.blocks_found - last_blocks;
-                    ctrl_bridge.blocks_found.fetch_add(delta, Ordering::Relaxed);
                     last_blocks = snap.blocks_found;
+                    let maturity = if snap.maturity > 0 {
+                        snap.maturity
+                    } else {
+                        NetworkParams::for_network(network).coinbase_maturity
+                    };
                     ctrl_bridge.push_event(
                         false,
                         format!(
-                            "Pool `{}` found a block! Shares credited toward next 24-block payout.",
+                            "Pool `{}` found a block! Shares credited toward next {maturity}-block payout.",
                             if snap.pool_name.is_empty() {
                                 &snap.pool_url
                             } else {
@@ -596,7 +585,8 @@ pub fn spawn_gui_pool_miner(
             stop_bridge.store(true, Ordering::SeqCst);
         });
 
-        let cfg = PoolMineConfig::new(pool_url, reward_address, worker_name, threads, full_mem);
+        let cfg = PoolMineConfig::new(pool_url, reward_address, worker_name, threads, full_mem)
+            .with_network(network);
         if let Err(e) = run_pool_miner_with_telemetry(&cfg, Arc::clone(&stop), Arc::clone(&tel)) {
             miner_ctrl.push_event(true, format!("Pool miner error: {e}"));
         }
@@ -761,5 +751,40 @@ mod tests {
         ctx.shutdown();
         let _ = delete_wallet_files(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_pools_roundtrip_and_early_error_exit_does_not_deadlock() {
+        let dir = temp_dir("pools_io");
+        assert!(load_saved_pools(&dir).is_empty());
+        let entries = vec![SavedPoolEntry {
+            name: "Local Test Pool".into(),
+            url: "wss://pool.example.com/ws".into(),
+            worker: "rig-a".into(),
+            custom_address: String::new(),
+        }];
+        save_pools_atomic(&dir, &entries).unwrap();
+        assert_eq!(load_saved_pools(&dir), entries);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Regression test: an invalid reward address causes run_pool_miner_with_telemetry to
+        // return early with Err. Ensure the bridge thread observes `stop` immediately so `join()`
+        // finishes without deadlocking on `running`.
+        let ctrl = Arc::new(MinerControl::new());
+        ctrl.running.store(true, Ordering::SeqCst);
+        let h = spawn_gui_pool_miner(
+            "ws://127.0.0.1:1/ws".into(),
+            "not-a-valid-address".into(),
+            "rig".into(),
+            Network::Mainnet,
+            Arc::clone(&ctrl),
+            1,
+            false,
+        );
+        h.join().unwrap();
+        assert!(!ctrl.running.load(Ordering::SeqCst));
+        assert!(!ctrl.pool_active.load(Ordering::SeqCst));
+        let ev = ctrl.take_event().expect("error event recorded");
+        assert!(ev.0);
     }
 }

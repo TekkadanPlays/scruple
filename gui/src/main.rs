@@ -10,6 +10,8 @@ mod inspector;
 mod ledger_ui;
 mod miner;
 mod multisig;
+mod multisig_view;
+mod pairing;
 mod pool_view;
 mod power;
 mod snapshot;
@@ -18,6 +20,7 @@ mod ui_kit;
 mod views;
 mod visualizer;
 mod wallet_store;
+mod webcam_qr;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -34,10 +37,11 @@ use eframe::egui::{self, Margin, Ui};
 use zeroize::{Zeroize, Zeroizing};
 
 use scruple::chain::{ChainConfig, ChainState};
-use scruple::crypto::Hash32;
+use scruple::crypto::{format_address_bech32m, Hash32};
 use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
 use scruple::params::{
-    Network, NetworkParams, DUST_FLOOR, GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
+    Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, GRAINS_PER_SCRUPLE,
+    MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{start_rpc, RPC_COOKIE_FILENAME};
@@ -52,7 +56,7 @@ use miner::{
 use multisig::MultisigState;
 use pool_view::PoolSubTab;
 use power::ActivityGuard;
-use snapshot::{spawn_snapshot_worker, UiSnapshot};
+use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
 use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerView};
 use wallet_store::{ActiveWallet, WalletFileInfo};
@@ -158,7 +162,6 @@ pub(crate) fn fmt_xsl_sym(grains: u64) -> String {
     format!("{SYMBOL} {} {TICKER}", fmt_xsl(grains))
 }
 
-#[cfg(test)]
 pub(crate) fn fmt_xsl_signed(grains: i64) -> String {
     if grains < 0 {
         format!("-{SYMBOL} {}", fmt_xsl(grains.unsigned_abs()))
@@ -209,18 +212,23 @@ pub(crate) fn outpoint_key(op: &OutPoint) -> String {
 }
 
 pub(crate) fn short(s: &str, keep: usize) -> String {
-    if s.len() <= keep * 2 + 1 {
+    let char_count = s.chars().count();
+    if char_count <= keep.saturating_mul(2).saturating_add(1) {
         s.to_string()
     } else {
-        format!("{}…{}", &s[..keep], &s[s.len() - keep..])
+        let prefix: String = s.chars().take(keep).collect();
+        let suffix: String = s.chars().skip(char_count - keep).collect();
+        format!("{prefix}…{suffix}")
     }
 }
 
 #[allow(dead_code)]
 pub(crate) fn short_path(p: &Path) -> String {
     let s = p.display().to_string();
-    if s.len() > 42 {
-        format!("…{}", &s[s.len() - 41..])
+    let count = s.chars().count();
+    if count > 42 {
+        let tail: String = s.chars().skip(count - 41).collect();
+        format!("…{tail}")
     } else {
         s
     }
@@ -436,6 +444,15 @@ pub(crate) enum Dialog {
     Qr {
         address: String,
     },
+    MultisigSyncQr {
+        title: String,
+        subtitle: String,
+        payload: String,
+        security_code: Option<String>,
+    },
+    TxDetail {
+        entry: Box<ChainTxHistoryRow>,
+    },
 }
 
 impl Dialog {
@@ -489,7 +506,9 @@ impl Dialog {
             Dialog::Backup { .. }
             | Dialog::ConfirmSend { .. }
             | Dialog::DeleteWallet { .. }
-            | Dialog::Qr { .. } => {}
+            | Dialog::Qr { .. }
+            | Dialog::MultisigSyncQr { .. }
+            | Dialog::TxDetail { .. } => {}
         }
     }
 }
@@ -760,15 +779,21 @@ impl ScrupleApp {
     }
 
     pub(crate) fn stop_background_miner(&mut self) {
+        let was_pool = self.miner.pool_active.load(Ordering::Relaxed);
         self.miner.running.store(false, Ordering::SeqCst);
         self.miner.single_cancel.store(true, Ordering::SeqCst);
-        self.set_ok("Stopping RandomX CPU solo miner…");
+        self.set_ok(if was_pool {
+            "Stopping RandomX CPU pool miner…"
+        } else {
+            "Stopping RandomX CPU solo miner…"
+        });
     }
 
     fn zeroize_all_secrets(&mut self) {
         if let Some(mut d) = self.dialog.take() {
             d.zeroize_secrets();
         }
+        self.multisig.reset_wizard_and_secrets();
         let mut guard = self.active_wallet.lock().unwrap();
         if let Some(mut aw) = guard.take() {
             aw.zeroize_passphrase();
@@ -798,6 +823,7 @@ impl ScrupleApp {
             }
             *guard = Some(aw);
         }
+        self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
         self.last_reconciled_height = u64::MAX;
         self.mark_wallet_dirty();
@@ -850,6 +876,7 @@ impl ScrupleApp {
                 None
             }
         };
+        self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
         self.last_reconciled_height = u64::MAX;
         self.mark_wallet_dirty();
@@ -1132,7 +1159,10 @@ impl ScrupleApp {
         let custom_addr = self.new_pool_addr.trim().to_string();
         if !custom_addr.is_empty() {
             if let Err(e) = scruple::crypto::parse_address_for_network(&custom_addr, self.network) {
-                self.set_err(format!("Invalid payout address: {e}"));
+                self.set_err(format!(
+                    "Invalid payout address for {:?}: {e}",
+                    self.network
+                ));
                 return;
             }
         }
@@ -1147,7 +1177,10 @@ impl ScrupleApp {
             worker,
             custom_address: custom_addr,
         };
-        let was_edit = if let Some(idx) = self.editing_pool_idx.filter(|&i| i < self.saved_pools.len()) {
+        let was_edit = if let Some(idx) = self
+            .editing_pool_idx
+            .filter(|&i| i < self.saved_pools.len())
+        {
             self.saved_pools[idx] = entry;
             self.selected_pool_idx = idx;
             true
@@ -1207,15 +1240,19 @@ impl ScrupleApp {
         let reward_address = if !entry.custom_address.trim().is_empty() {
             entry.custom_address.trim().to_string()
         } else {
+            let net = self.network;
             let found_addr = {
                 let guard = self.active_wallet.lock().unwrap();
                 guard.as_ref().and_then(|aw| {
-                    aw.wallet
+                    let k = aw
+                        .wallet
                         .keys
                         .iter()
                         .find(|k| !k.is_change())
-                        .or_else(|| aw.wallet.keys.first())
-                        .map(|k| k.address.clone())
+                        .or_else(|| aw.wallet.keys.first())?;
+                    k.addr_hash()
+                        .ok()
+                        .map(|h| format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &h))
                 })
             };
             match found_addr {
@@ -1228,10 +1265,6 @@ impl ScrupleApp {
                 }
             }
         };
-        if reward_address.is_empty() {
-            self.set_err("No payout address available for pool mining.");
-            return;
-        }
         if let Err(e) = scruple::crypto::parse_address_for_network(&reward_address, self.network) {
             self.set_err(format!(
                 "Invalid payout address for {:?}: {e}",
@@ -1256,6 +1289,7 @@ impl ScrupleApp {
             entry.url.clone(),
             reward_address,
             worker,
+            self.network,
             Arc::clone(&self.miner),
             threads,
             full_mem,
@@ -1580,10 +1614,7 @@ impl ScrupleApp {
                 st.target_payout_addr = target_payout_addr;
                 changed = true;
             }
-            st.latest
-                .as_ref()
-                .map(|r| r.pool_hashrate_hps)
-                .unwrap_or(0)
+            st.latest.as_ref().map(|r| r.pool_hashrate_hps).unwrap_or(0)
         };
         if changed {
             self.pool_poller_wake.store(true, Ordering::Release);
@@ -1685,8 +1716,10 @@ impl eframe::App for ScrupleApp {
 
         // Left navigation & wallet rail
         self.render_sidebar(ui, &snap, &palette);
-        self.visualizer_active
-            .store(matches!(self.tab, Tab::Visualizer | Tab::SoloMiner), Ordering::Release);
+        self.visualizer_active.store(
+            matches!(self.tab, Tab::Visualizer | Tab::SoloMiner),
+            Ordering::Release,
+        );
         self.pool_poller_active.store(
             self.tab == Tab::Pool || (self.tab == Tab::Overview && self.miner_pool_mode),
             Ordering::Release,
@@ -1708,7 +1741,7 @@ impl eframe::App for ScrupleApp {
                     Tab::Coins => self.tab_coins(ui, &snap, &palette),
                     Tab::Send => self.tab_send(ui, &snap, &palette),
                     Tab::Receive => self.tab_receive(ui, &snap, &palette),
-                    Tab::Multisig => self.tab_multisig(ui, &palette),
+                    Tab::Multisig => self.tab_multisig(ui, &snap, &palette),
                     Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
                     Tab::SoloMiner => self.tab_solo_miner(ui, &snap, &palette),
                     Tab::Pool => self.tab_pool(ui, &snap, &palette),
@@ -2231,6 +2264,7 @@ mod tests {
     #[test]
     fn gui_parse_scruples_and_launch_guards() {
         assert_eq!(parse_scruples("0.1").unwrap(), 10_000_000);
+        assert_eq!(short("wss://pöol.example/åäö/path", 6), "wss://…ö/path");
         assert_eq!(parse_scruples("0.00000001").unwrap(), 1);
         assert_eq!(parse_scruples("℈0.00005").unwrap(), DUST_FLOOR);
         assert_eq!(parse_scruples("℈ 0.00005").unwrap(), DUST_FLOOR);

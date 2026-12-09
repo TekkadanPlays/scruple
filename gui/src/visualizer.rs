@@ -58,8 +58,7 @@ pub(crate) fn spawn_pool_visualizer_poller(
             let active = visualizer_active.load(Ordering::Acquire);
             let forced = wake.swap(false, Ordering::AcqRel);
             let due = active
-                && (forced
-                    || last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(6)));
+                && (forced || last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(6)));
 
             if due {
                 let (url_opt, addr_opt) = {
@@ -199,7 +198,13 @@ pub(crate) fn merge_pool_telemetry(
         active_workers,
         unique_miners: rest.map(|r| r.unique_miners_connected).unwrap_or(0),
         round_shares: rest
-            .map(|r| if r.pool_round_shares > 0 { r.pool_round_shares } else { r.round_shares })
+            .map(|r| {
+                if r.pool_round_shares > 0 {
+                    r.pool_round_shares
+                } else {
+                    r.round_shares
+                }
+            })
             .unwrap_or(0),
         blocks_found,
         blocks_confirmed: rest.map(|r| r.blocks_confirmed).unwrap_or(0),
@@ -616,11 +621,7 @@ impl ScrupleApp {
                                 );
                             });
                         } else {
-                            self.render_network_hashrate_card(
-                                ui,
-                                &snap.analytics.block_series,
-                                p,
-                            );
+                            self.render_network_hashrate_card(ui, &snap.analytics.block_series, p);
                             self.render_block_cadence_card(ui, &snap.analytics.block_series, p);
                         }
                     }
@@ -749,9 +750,12 @@ impl ScrupleApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("Seed rotates in {} blk", epoch.blocks_until_rotation))
-                            .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(p.text_muted),
+                        RichText::new(format!(
+                            "Seed rotates in {} blk",
+                            epoch.blocks_until_rotation
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(p.text_muted),
                     );
                 });
             });
@@ -981,7 +985,11 @@ impl ScrupleApp {
                                 "0 H/s".into()
                             })
                             .font(FontId::new(12.0, FontFamily::Monospace))
-                            .color(if is_mining { p.success } else { p.text_muted }),
+                            .color(if is_mining {
+                                p.success
+                            } else {
+                                p.text_muted
+                            }),
                         );
                     });
                 });
@@ -1118,14 +1126,14 @@ impl ScrupleApp {
                 let y = inner.max.y - norm * inner.height();
                 pts.push(Pos2::new(x, y));
             }
-            let next_norm = ((diff_summary.next_expected_hashes - lo) / span).clamp(0.0, 1.0) as f32;
+            let next_norm =
+                ((diff_summary.next_expected_hashes - lo) / span).clamp(0.0, 1.0) as f32;
             let next_pt = Pos2::new(
                 inner.min.x + series.len() as f32 * step_x,
                 inner.max.y - next_norm * inner.height(),
             );
 
-            let fill_col =
-                Color32::from_rgba_unmultiplied(p.info.r(), p.info.g(), p.info.b(), 36);
+            let fill_col = Color32::from_rgba_unmultiplied(p.info.r(), p.info.g(), p.info.b(), 36);
             for w in pts.windows(2) {
                 let quad = vec![
                     w[0],
@@ -1144,7 +1152,12 @@ impl ScrupleApp {
                 ];
                 painter.add(egui::Shape::convex_polygon(
                     quad,
-                    Color32::from_rgba_unmultiplied(delta_col.r(), delta_col.g(), delta_col.b(), 28),
+                    Color32::from_rgba_unmultiplied(
+                        delta_col.r(),
+                        delta_col.g(),
+                        delta_col.b(),
+                        28,
+                    ),
                     Stroke::NONE,
                 ));
                 painter.line_segment([last_hist, next_pt], Stroke::new(2.0, delta_col));
@@ -1208,7 +1221,10 @@ impl ScrupleApp {
                     ));
                 } else if rel as usize == series.len() {
                     painter.line_segment(
-                        [Pos2::new(next_pt.x, inner.min.y), Pos2::new(next_pt.x, inner.max.y)],
+                        [
+                            Pos2::new(next_pt.x, inner.min.y),
+                            Pos2::new(next_pt.x, inner.max.y),
+                        ],
                         Stroke::new(1.0, p.border_default),
                     );
                     resp.on_hover_text(format!(
@@ -1235,9 +1251,12 @@ impl ScrupleApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("Seed rotates in {} blk", epoch.blocks_until_rotation))
-                            .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(p.text_muted),
+                        RichText::new(format!(
+                            "Seed rotates in {} blk",
+                            epoch.blocks_until_rotation
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(p.text_muted),
                     );
                 });
             });
@@ -2036,13 +2055,7 @@ mod tests {
             estimated_next_block_grains: 51_480_000,
             ..Default::default()
         };
-        let merged = merge_pool_telemetry(
-            Some(&ws),
-            Some(&rest),
-            None,
-            None,
-            None,
-        );
+        let merged = merge_pool_telemetry(Some(&ws), Some(&rest), None, None, None);
         assert!(merged.connected_ws);
         assert!(merged.rest_ok);
         assert_eq!(merged.pool_hps, 1950);

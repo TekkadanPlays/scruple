@@ -159,6 +159,7 @@ pub(crate) fn render_locked_header(
 /// Render an interactive locked-column row. Returns the row click/hover `Response`.
 /// Interactive child widgets (e.g. copy buttons, checkboxes) sit inside `new_child`
 /// sub-UIs and consume pointer clicks independently without triggering `row_resp`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_locked_row(
     ui: &mut Ui,
     p: &Palette,

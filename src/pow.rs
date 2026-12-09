@@ -288,6 +288,18 @@ pub fn effective_share_target(
     Ok(difficulty_to_target(share_difficulty.max(1)).max(net_target))
 }
 
+/// Approximate 1-in-N difficulty achieved by `hash` (first 64 big-endian bits of hash digest).
+pub fn hash_difficulty_approx(hash: &Hash32) -> u64 {
+    let hi = u64::from_be_bytes([
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+    ]);
+    if hi == 0 {
+        u64::MAX
+    } else {
+        (((1u128 << 64) / (hi as u128)).min(u64::MAX as u128)) as u64
+    }
+}
+
 /// A nonce/hash hit discovered while mining a disjoint pool nonce range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolShareHit {
@@ -475,20 +487,6 @@ impl RandomXEngine {
 impl Default for RandomXEngine {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Approximate "1-in-N" difficulty (`2^256 / hash`) of a 32-byte PoW hash.
-/// Used by pool workers and solo-miner visualizers to rank hashes.
-#[inline]
-pub fn hash_difficulty_approx(hash: &Hash32) -> u64 {
-    let hi = u64::from_be_bytes([
-        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
-    ]);
-    if hi == 0 {
-        u64::MAX
-    } else {
-        (((1u128 << 64) / (hi as u128)).min(u64::MAX as u128)) as u64
     }
 }
 
@@ -738,20 +736,6 @@ impl RandomXMiner {
         cancel: Arc<AtomicBool>,
         hash_counter: Arc<AtomicU64>,
     ) -> Result<Option<(BlockHeader, Hash32)>, PowError> {
-        self.mine_header_with_best_diff(seed, template_header, threads, cancel, hash_counter, None)
-    }
-
-    /// Like [`Self::mine_header`], additionally updating `best_diff` (monotonic max via `fetch_max`)
-    /// whenever a worker rolls a hash with higher approximate difficulty than previously seen.
-    pub fn mine_header_with_best_diff(
-        &mut self,
-        seed: Hash32,
-        template_header: BlockHeader,
-        threads: usize,
-        cancel: Arc<AtomicBool>,
-        hash_counter: Arc<AtomicU64>,
-        best_diff: Option<Arc<AtomicU64>>,
-    ) -> Result<Option<(BlockHeader, Hash32)>, PowError> {
         // Validate target_bits up front before spawning workers.
         let target = bits_to_target(template_header.target_bits)?;
         if cancel.load(Ordering::Acquire) {
@@ -766,10 +750,6 @@ impl RandomXMiner {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
             let mut hdr_bytes = hdr.to_bytes();
-            let mut local_best: u64 = best_diff
-                .as_ref()
-                .map(|b| b.load(Ordering::Relaxed))
-                .unwrap_or(0);
             while !cancel.load(Ordering::Acquire) {
                 hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                     .copy_from_slice(&hdr.nonce.to_le_bytes());
@@ -780,13 +760,6 @@ impl RandomXMiner {
                     .try_into()
                     .map_err(|_| PowError::RandomX("unexpected hash length".into()))?;
                 hash_counter.fetch_add(1, Ordering::Relaxed);
-                if let Some(ref bd) = best_diff {
-                    let d = hash_difficulty_approx(&hash);
-                    if d > local_best {
-                        local_best = d;
-                        bd.fetch_max(d, Ordering::Relaxed);
-                    }
-                }
                 if U256::from_be_bytes(&hash) <= target {
                     return Ok(Some((hdr, hash)));
                 }
@@ -810,7 +783,6 @@ impl RandomXMiner {
             let cancel_w = Arc::clone(&cancel);
             let found_w = Arc::clone(&found_flag);
             let counter_w = Arc::clone(&hash_counter);
-            let best_w = best_diff.clone();
             let winner_w = Arc::clone(&winner);
             let err_w = Arc::clone(&first_err);
             let cache_w = shared_cache.clone();
@@ -843,10 +815,6 @@ impl RandomXMiner {
                 };
 
                 let mut hdr_bytes = hdr.to_bytes();
-                let mut local_best: u64 = best_w
-                    .as_ref()
-                    .map(|b| b.load(Ordering::Relaxed))
-                    .unwrap_or(0);
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
                     hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
                         .copy_from_slice(&hdr.nonce.to_le_bytes());
@@ -858,7 +826,7 @@ impl RandomXMiner {
                                 *slot = Some(PowError::RandomX(e.to_string()));
                             }
                             found_w.store(true, Ordering::SeqCst);
-                            break;
+                            return;
                         }
                     };
                     let hash: Hash32 = match out.try_into() {
@@ -869,18 +837,10 @@ impl RandomXMiner {
                                 *slot = Some(PowError::RandomX("unexpected hash length".into()));
                             }
                             found_w.store(true, Ordering::SeqCst);
-                            break;
+                            return;
                         }
                     };
                     counter_w.fetch_add(1, Ordering::Relaxed);
-
-                    if let Some(ref bd) = best_w {
-                        let d = hash_difficulty_approx(&hash);
-                        if d > local_best {
-                            local_best = d;
-                            bd.fetch_max(d, Ordering::Relaxed);
-                        }
-                    }
 
                     if U256::from_be_bytes(&hash) <= target {
                         let mut slot = winner_w.lock().unwrap();
@@ -888,7 +848,7 @@ impl RandomXMiner {
                             *slot = Some((hdr, hash));
                             found_w.store(true, Ordering::SeqCst);
                         }
-                        break;
+                        return;
                     }
                     hdr.nonce = hdr.nonce.wrapping_add(step);
                 }
@@ -926,19 +886,23 @@ impl RandomXMiner {
         best_diff: Option<Arc<AtomicU64>>,
         share_tx: std::sync::mpsc::Sender<PoolShareHit>,
     ) -> Result<(), PowError> {
-        self.mine_pool_range_dynamic(
+        let _ = self.mine_pool_range_with_sink(
             seed,
             template_header,
             nonce_start,
             nonce_end,
             share_target,
+            0,
             threads,
             cancel,
             hash_counter,
             best_diff,
             None,
-            share_tx,
-        )
+            move |hit| {
+                let _ = share_tx.send(hit);
+            },
+        )?;
+        Ok(())
     }
 
     /// Variant of [`Self::mine_pool_range`] that polls `live_share_diff` on every hash iteration
@@ -958,14 +922,63 @@ impl RandomXMiner {
         live_share_diff: Option<Arc<AtomicU64>>,
         share_tx: std::sync::mpsc::Sender<PoolShareHit>,
     ) -> Result<(), PowError> {
+        let initial_diff = live_share_diff
+            .as_ref()
+            .map(|d| d.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let _ = self.mine_pool_range_with_sink(
+            seed,
+            template_header,
+            nonce_start,
+            nonce_end,
+            share_target,
+            initial_diff,
+            threads,
+            cancel,
+            hash_counter,
+            best_diff,
+            live_share_diff,
+            move |hit| {
+                let _ = share_tx.send(hit);
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Internal callback-based pool range scanner used by the pool client so qualified shares and
+    /// full block solutions can be routed without spawning per-job forwarding threads.
+    ///
+    /// Returns `Ok(true)` if the entire `[nonce_start, nonce_end]` range was exhausted without
+    /// cancellation, or `Ok(false)` if cancelled or empty.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mine_pool_range_with_sink<F>(
+        &mut self,
+        seed: Hash32,
+        template_header: BlockHeader,
+        nonce_start: u64,
+        nonce_end: u64,
+        initial_share_target: U256,
+        initial_share_diff: u64,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+        hash_counter: Arc<AtomicU64>,
+        best_diff: Option<Arc<AtomicU64>>,
+        live_share_diff: Option<Arc<AtomicU64>>,
+        on_hit: F,
+    ) -> Result<bool, PowError>
+    where
+        F: Fn(PoolShareHit) + Send + Sync + 'static,
+    {
+        bits_to_target(template_header.target_bits)?;
         if cancel.load(Ordering::Acquire) || nonce_start > nonce_end {
-            return Ok(());
+            return Ok(false);
         }
 
         self.ensure_seed(seed)?;
         let worker_count = threads.max(1);
-
         let first_err: Arc<Mutex<Option<PowError>>> = Arc::new(Mutex::new(None));
+        let on_hit = Arc::new(on_hit);
+
         let mode = self.mode;
         // Keep `self.flags` without `FLAG_LARGE_PAGES` for worker VMs (see `create_worker_vm`).
         let flags = self.flags;
@@ -979,7 +992,7 @@ impl RandomXMiner {
             let best_w = best_diff.clone();
             let live_diff_w = live_share_diff.clone();
             let err_w = Arc::clone(&first_err);
-            let share_w = share_tx.clone();
+            let hit_cb = Arc::clone(&on_hit);
             let cache_w = shared_cache.clone();
             let dataset_w = shared_dataset.clone();
             let Some(worker_start) = nonce_start.checked_add(worker_idx as u64) else {
@@ -1015,8 +1028,8 @@ impl RandomXMiner {
                 };
 
                 let mut hdr_bytes = hdr.to_bytes();
-                let mut active_share_target = share_target;
-                let mut cached_diff: u64 = 0;
+                let mut active_share_target = initial_share_target;
+                let mut cached_diff: u64 = initial_share_diff;
                 let mut local_best: u64 = best_w
                     .as_ref()
                     .map(|b| b.load(Ordering::Relaxed))
@@ -1065,7 +1078,7 @@ impl RandomXMiner {
                     }
 
                     if U256::from_be_bytes(&hash) <= active_share_target {
-                        let _ = share_w.send(PoolShareHit {
+                        hit_cb(PoolShareHit {
                             nonce: hdr.nonce,
                             hash,
                         });
@@ -1086,7 +1099,7 @@ impl RandomXMiner {
         if let Some(err) = first_err.lock().unwrap().take() {
             return Err(err);
         }
-        Ok(())
+        Ok(!cancel.load(Ordering::Acquire))
     }
 }
 
